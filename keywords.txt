@@ -1,0 +1,46 @@
+#######################################
+# Syntax Coloring Map For DFRobot_Phovion
+#######################################
+
+#######################################
+# Datatypes (KEYWORD1)
+#######################################
+
+DFRobot_Phovion	KEYWORD1
+ePhovionError_t	KEYWORD1
+ePhovionModel_t	KEYWORD1
+ePhovionPointStatus_t	KEYWORD1
+sPhovionPoint_t	KEYWORD1
+sPhovionObject_t	KEYWORD1
+sPhovionResult_t	KEYWORD1
+
+#######################################
+# Methods and Functions (KEYWORD2)
+#######################################
+
+begin	KEYWORD2
+setModel	KEYWORD2
+setReportInterval	KEYWORD2
+getDeviceBaud	KEYWORD2
+requestDeviceBaud	KEYWORD2
+confirmDeviceBaud	KEYWORD2
+read	KEYWORD2
+poll	KEYWORD2
+lastError	KEYWORD2
+
+#######################################
+# Constants (LITERAL1)
+#######################################
+
+eModelRgbd	LITERAL1
+eModelPose	LITERAL1
+eModelHand	LITERAL1
+eModelDetect	LITERAL1
+ePointValid	LITERAL1
+ePhovionOk	LITERAL1
+ePhovionTimeout	LITERAL1
+ePhovionCrc	LITERAL1
+ePhovionRejected	LITERAL1
+ePhovionOverflow	LITERAL1
+ePhovionBadFrame	LITERAL1
+ePhovionBadArg	LITERAL1
