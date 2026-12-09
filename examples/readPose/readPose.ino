@@ -1,14 +1,16 @@
 /*!
- * @file streamPose.ino
- * @brief Example: stream body pose and print the nose when generation changes.
+ * @file readPose.ino
+ * @brief Example: read body pose in a loop and print the nose when generation changes.
  * @n Wiring is the hardware connection table below. VCC is 3.3 V only.
- * @n UNO, Mega2560 and Leonardo are not supported. Baud rate cannot be changed. Use 115200 8N1.
+ * @n UNO, Mega2560 and Leonardo are not supported. This example stays at 115200 8N1.
+ * @n setDeviceBaud() stores a rate for the next power-on and is not called here.
+ * @n ESP8266 SoftwareSerial can drop long frames at 115200. Ten-person pose needs a hardware UART.
  * @n micro:bit UART pins are marked X. Raspberry Pi 4B uses a Python driver.
  * @details Flow: `Serial.begin(115200)` -> `while (!Serial);` -> open the sensor port ->
- *          `begin()` -> `setModel(eModelPose)` -> `setReportInterval(100)`.
- *          100 ms is the minimum push gap, not a frame-rate promise. In `loop()`, only
- *          `poll()`. Print the person count and nose (point 0) when `generation` changes.
- *          Use zMm only when status is valid.
+ *          `begin()` -> `setModel(eModelPose)`. In `loop()`, call `read()` and print the
+ *          person count and nose (point 0) when `generation` changes.
+ *          Use zMm only when status is valid. A ten-person frame is about 1520 bytes,
+ *          which is roughly 132 ms on this port, so the loop rate follows the link.
  * @copyright   Copyright (c) 2026 DFRobot Co.Ltd (http://www.dfrobot.com)
  * @License     The MIT License (MIT)
  * @author [thdyyl](yuanlong.yu@dfrobot.com)
@@ -59,18 +61,18 @@ void setup(void) {
     Serial.print("setModel failed, error=");
     Serial.println((int)phovion.lastError());
   }
-  if (!phovion.setReportInterval(100)) {
-    Serial.print("setReportInterval failed, error=");
-    Serial.println((int)phovion.lastError());
-  }
 }
 
 void loop(void) {
   static sPhovionResult_t result;
-  if (!phovion.poll(&result)) {
+  if (!phovion.read(&result, 2200)) {
+    Serial.print("read failed, error=");
+    Serial.println((int)phovion.lastError());
+    delay(200);
     return;
   }
   if (result.model != eModelPose) {
+    Serial.println("waiting for pose model");
     return;
   }
   if (haveGeneration && result.generation == lastGeneration) {

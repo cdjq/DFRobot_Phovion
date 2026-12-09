@@ -2,11 +2,13 @@
  * @file readHand.ino
  * @brief Example: select the hand model, then print boxes and valid RGB-axis depth.
  * @n Wiring is the hardware connection table below. VCC is 3.3 V only.
- * @n UNO, Mega2560 and Leonardo are not supported. Baud rate cannot be changed. Use 115200 8N1.
+ * @n UNO, Mega2560 and Leonardo are not supported. This example stays at 115200 8N1.
+ * @n setDeviceBaud() stores a rate for the next power-on and is not called here.
+ * @n ESP8266 SoftwareSerial can drop long frames at 115200. Ten-person pose needs a hardware UART.
  * @n micro:bit UART pins are marked X. Raspberry Pi 4B uses a Python driver.
  * @details This is the hand demo. Flow: `Serial.begin(115200)` -> `while (!Serial);` ->
  *          open the sensor port -> `begin()` -> `setModel(eModelHand)`.
- *          `setModel()` only means the request was accepted. In `loop()`, `read()` until
+ *          `setModel()` activates HAND and saves it for power-on. In `loop()`, `read()` until
  *          `model` is HAND, then print each box and points whose status is valid.
  *          XY is 0..1000 on the 480x360 source image. A non-zero status is not a distance.
  *          A result with objectCount 0 is a successful read.

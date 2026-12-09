@@ -1,9 +1,14 @@
 /**
  * @file DFRobot_Phovion.h
  * @brief Host library for the Phovion Spatial Perception P2 data UART.
- * @copyright Copyright (c) 2026 DFRobot Co.Ltd
+ * @details The caller opens the UART. begin() only clears the receive buffer.
+ * @n read() requests and returns one result. The library does not enable pushed results.
+ * @copyright Copyright (c) 2026 DFRobot Co.Ltd (http://www.dfrobot.com)
+ * @license The MIT License (MIT)
  * @author [thdyyl](yuanlong.yu@dfrobot.com)
+ * @version V1.0.0
  * @date 2026-12-04
+ * @url https://github.com/DFRobot/DFRobot_Phovion
  */
 
 #ifndef __DFROBOT_PHOVION_H
@@ -12,34 +17,42 @@
 #include <Arduino.h>
 #include <Stream.h>
 
+/* Debug print. Leave ENABLE_DBG undefined in a release build. */
+// #define ENABLE_DBG
+#ifdef ENABLE_DBG
+#define DBG(...) { Serial.print("["); Serial.print(__FUNCTION__); Serial.print("(): "); Serial.print(__LINE__); Serial.print(" ] "); Serial.println(__VA_ARGS__); }
+#else
+#define DBG(...)
+#endif
+
 #define PHOVION_HOST_SOF            0x5Au  ///< Host frame marker
 #define PHOVION_DEV_SOF             0xA5u  ///< Device frame marker
 #define PHOVION_VER_BAUD            0x01u  ///< Baud-rate command version
 #define PHOVION_VER_AI              0x02u  ///< AI result command version
-#define PHOVION_CMD_GET_BAUD        0x02u  ///< Query the baud rate the device is using
-#define PHOVION_CMD_SET_BAUD        0x03u  ///< Ask the device to switch baud rate
-#define PHOVION_CMD_CONFIRM_BAUD    0x04u  ///< Confirm the new baud rate after the host switches
+#define PHOVION_CMD_SAVE_BAUD       0x05u  ///< Save a baud rate for the next power-on
 #define PHOVION_CMD_GET_RESULT      0x10u  ///< Read the latest AI result
-#define PHOVION_CMD_SET_INTERVAL    0x11u  ///< Set the minimum interval of pushed results
-#define PHOVION_CMD_SET_MODEL       0x12u  ///< Request an AI model switch
-#define PHOVION_RSP_BAUD            0x82u  ///< Current baud rate, uint32 little-endian
-#define PHOVION_RSP_BAUD_SWITCH     0x83u  ///< Old baud then new baud, two uint32 values
+#define PHOVION_CMD_SET_MODEL       0x12u  ///< Switch and save the AI model
+#define PHOVION_CMD_GET_BOOT_MODEL  0x14u  ///< Query the active and saved models
+#define PHOVION_RSP_SAVE_BAUD       0x85u  ///< Save status int32, then the saved baud uint32
 #define PHOVION_RSP_RESULT          0x90u  ///< Latest recognition result
-#define PHOVION_RSP_INTERVAL        0x91u  ///< Accepted report interval, uint16 little-endian
 #define PHOVION_RSP_MODEL           0x92u  ///< Accepted model number, one byte
+#define PHOVION_RSP_BOOT_MODEL      0x94u  ///< Active model byte, then saved model byte
 #define PHOVION_RSP_ERROR           0xFFu  ///< Command or argument rejected, empty payload
 #define PHOVION_META_SIZE           32u    ///< Fixed result-info size inside a 0x90 payload
 #define PHOVION_OBJECT_HEAD         12u    ///< Bytes in one object header
 #define PHOVION_POINT_SIZE          8u     ///< Bytes in one keypoint
 #define PHOVION_PROTO_MAX_OBJECTS   10u    ///< Largest object_count the device may send
 #define PHOVION_PROTO_MAX_POINTS    21u    ///< Largest point_count the device may send
+#define PHOVION_PROTO_MAX_PAYLOAD   (PHOVION_META_SIZE + PHOVION_PROTO_MAX_OBJECTS * (PHOVION_OBJECT_HEAD + PHOVION_PROTO_MAX_POINTS * PHOVION_POINT_SIZE))  ///< Largest payload the protocol may send
 #define PHOVION_MAX_OBJECTS         2u     ///< Objects stored by this build; raise for 10-person pose
 #define PHOVION_MAX_POINTS          21u    ///< Points stored per object by this build
 #define PHOVION_MAX_REQUEST         8u     ///< Device drops a request payload longer than this
 #define PHOVION_MAX_PAYLOAD         (PHOVION_META_SIZE + PHOVION_MAX_OBJECTS * (PHOVION_OBJECT_HEAD + PHOVION_MAX_POINTS * PHOVION_POINT_SIZE))  ///< Largest payload this build can hold
 #define PHOVION_MAX_FRAME           (PHOVION_MAX_PAYLOAD + 8u)  ///< Largest full frame this build can hold
 #define PHOVION_QUERY_TIMEOUT_MS    2200u  ///< Wait for a normal command reply
-#define PHOVION_BAUD_CONFIRM_MS     300u   ///< Device rolls back if confirm is later than this
+#define PHOVION_CONFIG_SAVE_MS      6000u  ///< Allows a Flash bank rotation
+#define PHOVION_MODEL_SWITCH_MS    8000u  ///< Allows Flash verification and model activation
+#define PHOVION_BAUD_SAVE_MS        PHOVION_CONFIG_SAVE_MS  ///< Baud save timeout
 #define PHOVION_XY_SCALE            1000u  ///< XY full-scale on the 480x360 source image
 #define PHOVION_IMAGE_WIDTH         480u   ///< Source RGB width used by XY
 #define PHOVION_IMAGE_HEIGHT        360u   ///< Source RGB height used by XY
@@ -61,28 +74,44 @@ typedef enum {
   ePhovionOk = 0,       /**< Success. A result with zero objects is still success. */
   ePhovionTimeout,      /**< No matching reply before the wait expired. */
   ePhovionCrc,          /**< A checksum failed and no later good frame completed the call. */
-  ePhovionRejected,     /**< Device returned 0xFF. The payload has no detailed reason. */
-  ePhovionOverflow,     /**< Frame is legal but larger than PHOVION_MAX_OBJECTS or PHOVION_MAX_POINTS. */
+  ePhovionRejected,     /**< Device rejected the command. */
+  ePhovionOverflow,     /**< Frame fits the protocol but is larger than this build. */
   ePhovionBadFrame,     /**< Length, reserved byte, model, or depth/status pair is illegal. */
   ePhovionBadArg,       /**< Argument rejected before a frame was sent. */
+  ePhovionSaveFailed,   /**< A Flash save response reported a nonzero status. */
 } ePhovionError_t;
 
 /**
  * @enum ePhovionModel_t
  * @brief UART model number. This is not the firmware-internal model id.
  */
-typedef enum {
-  eModelRgbd = 0,   /**< RGB and ToF only. object_count stays 0. */
+typedef enum : uint8_t {
+  eModelRgbd = 0,   /**< No AI model. The result stays empty: object_count 0, 40-byte frame. RGB and ToF are not sent on this port. */
   eModelPose = 1,   /**< Body, 17 COCO points, up to 10 people. */
   eModelHand = 2,   /**< Hand, 21 points, 0 to 2 hands in one RGB frame. */
   eModelDetect = 3, /**< Detection. New firmware sends 2 points per box. */
 } ePhovionModel_t;
 
 /**
+ * @enum ePhovionBaud_t
+ * @brief Baud rates the device accepts. The value is the rate written by setDeviceBaud().
+ */
+typedef enum {
+  eBaud9600 = 9600,     /**< 9600 bit/s. */
+  eBaud19200 = 19200,   /**< 19200 bit/s. */
+  eBaud38400 = 38400,   /**< 38400 bit/s. */
+  eBaud57600 = 57600,   /**< 57600 bit/s. */
+  eBaud115200 = 115200, /**< 115200 bit/s. The examples use this rate. */
+  eBaud230400 = 230400, /**< 230400 bit/s. */
+  eBaud460800 = 460800, /**< 460800 bit/s. */
+  eBaud921600 = 921600, /**< 921600 bit/s. */
+} ePhovionBaud_t;
+
+/**
  * @enum ePhovionPointStatus_t
  * @brief Point status is one value, not a bit mask. Non-zero means zMm is not a distance.
  */
-typedef enum {
+typedef enum : uint8_t {
   ePointValid = 0,          /**< zMm is a usable RGB-axis distance. */
   ePointNoTimePair = 1,     /**< No ToF frame inside the time window. */
   ePointLowConfidence = 2,  /**< AI confidence below 128/255 or XY out of range. */
@@ -103,8 +132,8 @@ typedef struct {
   uint16_t x;          /**< 0..1000 across the 480-wide source image. */
   uint16_t y;          /**< 0..1000 across the 360-high source image. */
   uint16_t zMm;        /**< RGB optical-axis depth in millimeters. Ignore it unless status is ePointValid. */
-  uint8_t confidence;  /**< AI confidence, 0..255. Percent is value * 100 / 255. */
-  uint8_t status;      /**< ePhovionPointStatus_t. */
+  uint8_t confidence;           /**< AI confidence, 0..255. Percent is value * 100 / 255. */
+  ePhovionPointStatus_t status; /**< Point state. zMm is a distance only when this is ePointValid. */
 } sPhovionPoint_t;
 
 /**
@@ -135,7 +164,7 @@ typedef struct {
   uint32_t generation;    /**< Result generation. The same value is not a new inference. */
   uint16_t inferenceMs;   /**< Inference time in milliseconds. */
   int16_t dtMs;           /**< ToF completion minus RGB completion. Signed. */
-  uint8_t model;          /**< ePhovionModel_t of this result, which can lag a setModel request. */
+  ePhovionModel_t model;  /**< Model of this result, which can lag a setModel request. */
   uint8_t objectCount;    /**< 0..10, also copied into the stored objects that fit. */
   uint8_t flags;          /**< PHOVION_FLAG_* bits. Several may be set together. */
   uint8_t reserved;       /**< Device sends 0. */
@@ -151,60 +180,51 @@ typedef struct {
 class DFRobot_Phovion {
 public:
   /**
+   * @fn DFRobot_Phovion
+   * @brief Does not open the serial port and does not change the baud rate.
    * @n Does not open the serial port and does not change the baud rate.
    * @param stream UART already begun at the baud rate the camera is using.
    */
   DFRobot_Phovion(Stream &stream);
 
   /**
+   * @fn begin
+   * @brief Clears the receive buffer only. It does not probe the camera and does not change either baud rate.
    * @n Clears the receive buffer only. It does not probe the camera and does not change either baud rate.
    * @return true. The port must already be open.
    */
   bool begin(void);
 
   /**
-   * @n The 0x92 echo only means the switch request was accepted. Keep reading 0x90 until result.model matches.
-   *    Frames in between may still belong to the previous model. A HAND label is an estimated left or right hand, not a track id.
+   * @fn setModel
+   * @brief Switch the AI model and save it for power-on.
+   * @n Frames already in transit may still belong to the previous model.
+   *    A HAND label is an estimated left or right hand, not a track id.
+   *    eModelRgbd: stops AI inference. Every read returns an empty 40-byte frame with object_count 0, and its model field is 0. RGB images and raw ToF data are not sent on this port.
+   *    eModelPose: body, 17 COCO points, up to 10 people.
+   *    eModelHand: hand, 21 points, 0 to 2 hands in one RGB frame.
+   *    eModelDetect: detection, 2 points per box on new firmware.
    * @param model eModelRgbd, eModelPose, eModelHand, or eModelDetect.
-   * @return true when the device echoes the same model byte.
+   * @return true when the requested model is active and saved. Requires compatible firmware.
    */
-  bool setModel(uint8_t model);
+  bool setModel(ePhovionModel_t model);
 
   /**
-   * @n intervalMs is the minimum gap between pushed 0x90 frames, not a guaranteed frame rate.
-   *    Model time and the UART bandwidth still limit the rate. 0 stops the push. 20 to 65535 starts it. 1 to 19 is rejected locally.
-   *    After a stop, one 0x90 already on the wire may arrive before 0x91.
-   * @param intervalMs 0 or 20..65535.
-   * @return true when the device echoes the same interval.
+   * @fn setDeviceBaud
+   * @brief Store a baud rate that the device uses after the next power-on.
+   * @n Sends 0x05 and waits for 0x85. The UART in use stays at its current rate, so the host port is not changed.
+   *    Open the host UART at the saved rate only after power has been removed and restored.
+   *    Saving the rate that is already stored returns success and does not use another record.
+   *    eBaud9600, eBaud19200, eBaud38400, eBaud57600, eBaud115200, eBaud230400, eBaud460800, eBaud921600:
+   *    each enumerator value is the bit rate sent in the request, and a rate outside this set is rejected locally.
+   * @param baud eBaud9600 through eBaud921600. The enumerator value is the bit rate.
+   * @return true when 0x85 reports status 0 and echoes the same rate. A non-zero status sets lastError() to ePhovionSaveFailed.
    */
-  bool setReportInterval(uint16_t intervalMs);
+  bool setDeviceBaud(ePhovionBaud_t baud);
 
   /**
-   * @n Echoes the baud this port is already using. A reply can be parsed only when the host UART is at that same rate, so this does not discover an unknown rate. Change the rate with requestDeviceBaud().
-   * @param baud Receives the uint32 rate from the 0x82 reply.
-   * @return true when a 4-byte 0x82 reply arrives.
-   */
-  bool getDeviceBaud(uint32_t *baud);
-
-  /**
-   * @n After an 0x83 reply the device switches as soon as that frame is sent and waits about 300 ms.
-   *    Change the host UART to the new rate and call confirmDeviceBaud() inside that window.
-   *    Changing only the host baud does not change the device. An 0x82 reply means the device was already at this rate, so no confirm is required.
-   *    The new rate is kept in a backup register and may return to 115200 if that domain loses power.
-   * @param baud One of 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600.
-   * @param previousBaud Receives the rate before the change. May be null.
-   * @return true when the device accepted the request. The host baud is still unchanged.
-   */
-  bool requestDeviceBaud(uint32_t baud, uint32_t *previousBaud);
-
-  /**
-   * @n Send this only after the host UART is already at the new rate. The wait is 300 ms, not the normal 2200 ms query timeout.
-   * @param baud Receives the rate echoed by 0x82. May be null.
-   * @return true when the device confirms the new rate.
-   */
-  bool confirmDeviceBaud(uint32_t *baud);
-
-  /**
+   * @fn read
+   * @brief Send 0x10 and wait for the next result.
    * @n Sends 0x10 and waits for the next 0x90. That frame is the latest result, not a fresh capture.
    *    objectCount 0 and a 40-byte frame is a successful read, not a link failure.
    *    A point with status other than 0 has zMm 0 and must not be shown as a distance of 0 mm.
@@ -216,16 +236,11 @@ public:
   bool read(sPhovionResult_t *result, uint32_t timeoutMs = PHOVION_QUERY_TIMEOUT_MS);
 
   /**
-   * @n Does not transmit. Returns one 0x90 that is already in the buffer, or the latest 0x90 cached while a control command was waiting.
-   *    Call it often while streaming. The receive buffer holds one frame of this build, not a queue of large pose frames.
-   * @param result Filled when a new legal result is ready.
-   * @return true when result was written.
-   */
-  bool poll(sPhovionResult_t *result);
-
-  /**
+   * @fn lastError
+   * @brief Status of the last completed public call.
    * @n OK after a successful call. TIMEOUT means no reply. CRC means a checksum failed first. REJECTED is an 0xFF ack with no detail code.
-   *    OVERFLOW means the frame is legal on the wire but larger than this build. BAD_FRAME is a broken length or depth/status pair. BAD_ARG was rejected locally.
+   *    OVERFLOW means the frame fits the protocol but not this build. SAVE_FAILED means the device reported a Flash save failure.
+   *    BAD_FRAME is a broken length or depth/status pair. BAD_ARG was rejected locally.
    * @return The most recent completed status.
    */
   ePhovionError_t lastError(void);
@@ -237,8 +252,6 @@ private:
   uint16_t _skip;
   ePhovionError_t _error;
   bool _sawCrc;
-  bool _heldValid;
-  sPhovionResult_t _held;
 
   static uint16_t crc16(const uint8_t *data, size_t length);
   static uint16_t rd16(const uint8_t *data);
@@ -253,7 +266,7 @@ private:
   int checkResult(uint8_t headerCount);
   void fillResult(sPhovionResult_t *out);
   bool waitCommand(uint8_t version, uint8_t expectCmd, uint8_t *payload, uint8_t *payloadLen, uint8_t payloadMax, uint32_t timeoutMs);
-  bool waitBaudReply(uint32_t timeoutMs, uint8_t *cmd, uint8_t *payload, uint8_t *payloadLen);
+  bool getModelConfig(ePhovionModel_t &active, ePhovionModel_t &saved);
 };
 
 #endif

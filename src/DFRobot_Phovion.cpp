@@ -1,9 +1,15 @@
 /**
  * @file DFRobot_Phovion.cpp
  * @brief Phovion P2 UART master. Frames are parsed field by field, never cast onto a struct.
- * @copyright Copyright (c) 2026 DFRobot Co.Ltd
+ * @details CRC, framing, and little-endian reads stay inside this file.
+ * @n Results are pulled with command 0x10 only. A 0x90 that arrives while a control
+ *    reply is pending is validated and discarded instead of being taken as that reply.
+ * @copyright Copyright (c) 2026 DFRobot Co.Ltd (http://www.dfrobot.com)
+ * @license The MIT License (MIT)
  * @author [thdyyl](yuanlong.yu@dfrobot.com)
+ * @version V1.0.0
  * @date 2026-12-04
+ * @url https://github.com/DFRobot/DFRobot_Phovion
  */
 
 #include "DFRobot_Phovion.h"
@@ -14,16 +20,13 @@ DFRobot_Phovion::DFRobot_Phovion(Stream &stream)
     _len(0),
     _skip(0),
     _error(ePhovionOk),
-    _sawCrc(false),
-    _heldValid(false) {
+    _sawCrc(false) {
   memset(_buf, 0, sizeof(_buf));
-  memset(&_held, 0, sizeof(_held));
 }
 
 bool DFRobot_Phovion::begin(void) {
   _len = 0;
   _skip = 0;
-  _heldValid = false;
   _sawCrc = false;
   while (_stream.available() > 0) {
     (void)_stream.read();
@@ -32,134 +35,86 @@ bool DFRobot_Phovion::begin(void) {
   return true;
 }
 
-bool DFRobot_Phovion::setModel(uint8_t model) {
-  if (model > eModelDetect) {
+bool DFRobot_Phovion::setModel(ePhovionModel_t model) {
+  const uint8_t code = (uint8_t)model;
+  if (code > eModelDetect) {
     _error = ePhovionBadArg;
     return false;
   }
-  if (!sendFrame(PHOVION_VER_AI, PHOVION_CMD_SET_MODEL, &model, 1)) {
+  if (!sendFrame(PHOVION_VER_AI, PHOVION_CMD_SET_MODEL, &code, 1)) {
     return false;
   }
-  uint8_t payload[PHOVION_MAX_REQUEST];
+  uint8_t payload[1];
   uint8_t length = 0;
-  if (!waitCommand(PHOVION_VER_AI, PHOVION_RSP_MODEL, payload, &length, sizeof(payload), PHOVION_QUERY_TIMEOUT_MS)) {
+  if (!waitCommand(PHOVION_VER_AI, PHOVION_RSP_MODEL, payload, &length,
+                   sizeof(payload), PHOVION_MODEL_SWITCH_MS)) {
     return false;
   }
-  if (length != 1 || payload[0] != model) {
+  if (length != sizeof(payload) || payload[0] != code) {
     _error = ePhovionBadFrame;
     return false;
   }
+
+  // Earlier firmware echoed 0x92 before the switch and did not save the model.
+  ePhovionModel_t active, saved;
+  if (!getModelConfig(active, saved)) {
+    return false;
+  }
+  if (active != model || saved != model) {
+    _error = ePhovionSaveFailed;
+    return false;
+  }
+  return true;
+}
+
+bool DFRobot_Phovion::getModelConfig(ePhovionModel_t &active, ePhovionModel_t &saved) {
+  if (!sendFrame(PHOVION_VER_AI, PHOVION_CMD_GET_BOOT_MODEL, nullptr, 0)) {
+    return false;
+  }
+  uint8_t payload[2];
+  uint8_t length = 0;
+  if (!waitCommand(PHOVION_VER_AI, PHOVION_RSP_BOOT_MODEL, payload, &length,
+                   sizeof(payload), PHOVION_QUERY_TIMEOUT_MS)) {
+    return false;
+  }
+  /* 0xFF means the device has no saved boot model yet. */
+  if (length != sizeof(payload) || payload[0] > eModelDetect ||
+      (payload[1] > eModelDetect && payload[1] != 0xFFu)) {
+    _error = ePhovionBadFrame;
+    return false;
+  }
+  active = (ePhovionModel_t)payload[0];
+  saved = (ePhovionModel_t)payload[1];
   _error = ePhovionOk;
   return true;
 }
 
-bool DFRobot_Phovion::setReportInterval(uint16_t intervalMs) {
-  if (intervalMs != 0 && intervalMs < 20) {
-    _error = ePhovionBadArg;
-    return false;
-  }
-  uint8_t payloadIn[2];
-  payloadIn[0] = (uint8_t)intervalMs;
-  payloadIn[1] = (uint8_t)(intervalMs >> 8);
-  if (!sendFrame(PHOVION_VER_AI, PHOVION_CMD_SET_INTERVAL, payloadIn, sizeof(payloadIn))) {
-    return false;
-  }
-  uint8_t payload[PHOVION_MAX_REQUEST];
-  uint8_t length = 0;
-  if (!waitCommand(PHOVION_VER_AI, PHOVION_RSP_INTERVAL, payload, &length, sizeof(payload), PHOVION_QUERY_TIMEOUT_MS)) {
-    return false;
-  }
-  if (length != 2 || payload[0] != payloadIn[0] || payload[1] != payloadIn[1]) {
-    _error = ePhovionBadFrame;
-    return false;
-  }
-  _error = ePhovionOk;
-  return true;
-}
-
-bool DFRobot_Phovion::getDeviceBaud(uint32_t *baud) {
-  if (baud == nullptr) {
-    _error = ePhovionBadArg;
-    return false;
-  }
-  if (!sendFrame(PHOVION_VER_BAUD, PHOVION_CMD_GET_BAUD, nullptr, 0)) {
-    return false;
-  }
-  uint8_t payload[PHOVION_MAX_REQUEST];
-  uint8_t length = 0;
-  if (!waitCommand(PHOVION_VER_BAUD, PHOVION_RSP_BAUD, payload, &length, sizeof(payload), PHOVION_QUERY_TIMEOUT_MS)) {
-    return false;
-  }
-  if (length != 4) {
-    _error = ePhovionBadFrame;
-    return false;
-  }
-  *baud = rd32(payload);
-  _error = ePhovionOk;
-  return true;
-}
-
-bool DFRobot_Phovion::requestDeviceBaud(uint32_t baud, uint32_t *previousBaud) {
-  if (!baudAllowed(baud)) {
+bool DFRobot_Phovion::setDeviceBaud(ePhovionBaud_t baud) {
+  const uint32_t rate = (uint32_t)baud;
+  if (!baudAllowed(rate)) {
     _error = ePhovionBadArg;
     return false;
   }
   uint8_t payloadIn[4];
-  payloadIn[0] = (uint8_t)baud;
-  payloadIn[1] = (uint8_t)(baud >> 8);
-  payloadIn[2] = (uint8_t)(baud >> 16);
-  payloadIn[3] = (uint8_t)(baud >> 24);
-  if (!sendFrame(PHOVION_VER_BAUD, PHOVION_CMD_SET_BAUD, payloadIn, sizeof(payloadIn))) {
-    return false;
-  }
-  _stream.flush();
-  uint8_t cmd = 0;
-  uint8_t payload[PHOVION_MAX_REQUEST];
-  uint8_t length = 0;
-  if (!waitBaudReply(PHOVION_QUERY_TIMEOUT_MS, &cmd, payload, &length)) {
-    return false;
-  }
-  if (cmd == PHOVION_RSP_BAUD) {
-    if (length != 4) {
-      _error = ePhovionBadFrame;
-      return false;
-    }
-    if (previousBaud != nullptr) {
-      *previousBaud = rd32(payload);
-    }
-    _error = ePhovionOk;
-    return true;
-  }
-  if (cmd == PHOVION_RSP_BAUD_SWITCH) {
-    if (length != 8 || rd32(payload + 4) != baud) {
-      _error = ePhovionBadFrame;
-      return false;
-    }
-    if (previousBaud != nullptr) {
-      *previousBaud = rd32(payload);
-    }
-    _error = ePhovionOk;
-    return true;
-  }
-  _error = ePhovionBadFrame;
-  return false;
-}
-
-bool DFRobot_Phovion::confirmDeviceBaud(uint32_t *baud) {
-  if (!sendFrame(PHOVION_VER_BAUD, PHOVION_CMD_CONFIRM_BAUD, nullptr, 0)) {
+  payloadIn[0] = (uint8_t)rate;
+  payloadIn[1] = (uint8_t)(rate >> 8);
+  payloadIn[2] = (uint8_t)(rate >> 16);
+  payloadIn[3] = (uint8_t)(rate >> 24);
+  if (!sendFrame(PHOVION_VER_BAUD, PHOVION_CMD_SAVE_BAUD, payloadIn, sizeof(payloadIn))) {
     return false;
   }
   uint8_t payload[PHOVION_MAX_REQUEST];
   uint8_t length = 0;
-  if (!waitCommand(PHOVION_VER_BAUD, PHOVION_RSP_BAUD, payload, &length, sizeof(payload), PHOVION_BAUD_CONFIRM_MS)) {
+  if (!waitCommand(PHOVION_VER_BAUD, PHOVION_RSP_SAVE_BAUD, payload, &length, sizeof(payload), PHOVION_BAUD_SAVE_MS)) {
     return false;
   }
-  if (length != 4) {
+  if (length != 8 || rd32(payload + 4) != rate) {
     _error = ePhovionBadFrame;
     return false;
   }
-  if (baud != nullptr) {
-    *baud = rd32(payload);
+  if (rd32(payload) != 0) {
+    _error = ePhovionSaveFailed;
+    return false;
   }
   _error = ePhovionOk;
   return true;
@@ -170,7 +125,6 @@ bool DFRobot_Phovion::read(sPhovionResult_t *result, uint32_t timeoutMs) {
     _error = ePhovionBadArg;
     return false;
   }
-  _heldValid = false;
   if (!sendFrame(PHOVION_VER_AI, PHOVION_CMD_GET_RESULT, nullptr, 0)) {
     return false;
   }
@@ -211,52 +165,6 @@ bool DFRobot_Phovion::read(sPhovionResult_t *result, uint32_t timeoutMs) {
     consume(length);
   }
   _error = _sawCrc ? ePhovionCrc : ePhovionTimeout;
-  return false;
-}
-
-bool DFRobot_Phovion::poll(sPhovionResult_t *result) {
-  if (result == nullptr) {
-    _error = ePhovionBadArg;
-    return false;
-  }
-  if (_heldValid) {
-    *result = _held;
-    _heldValid = false;
-    _error = ePhovionOk;
-    return true;
-  }
-  ingest();
-  bool overflowed = false;
-  while (true) {
-    uint8_t version = 0;
-    uint8_t cmd = 0;
-    uint8_t count = 0;
-    uint16_t length = 0;
-    int got = nextFrame(&version, &cmd, &count, &length);
-    if (got == 0) {
-      break;
-    }
-    if (got < 0) {
-      overflowed = true;
-      continue;
-    }
-    if (version == PHOVION_VER_AI && cmd == PHOVION_RSP_RESULT) {
-      int checked = checkResult(count);
-      if (checked > 0) {
-        fillResult(result);
-        consume(length);
-        _error = ePhovionOk;
-        return true;
-      }
-      consume(length);
-      _error = checked < 0 ? ePhovionOverflow : ePhovionBadFrame;
-      return false;
-    }
-    consume(length);
-  }
-  if (overflowed) {
-    _error = ePhovionOverflow;
-  }
   return false;
 }
 
@@ -379,13 +287,15 @@ int DFRobot_Phovion::nextFrame(uint8_t *version, uint8_t *cmd, uint8_t *count, u
       continue;
     }
     uint16_t n = rd16(_buf + 4);
-    if (n > 2040) {
+    if (n > PHOVION_PROTO_MAX_PAYLOAD) {
       dropByte();
       continue;
     }
     if (n > PHOVION_MAX_PAYLOAD) {
-      dropByte();
-      continue;
+      uint16_t total = (uint16_t)(n + 8u);
+      _skip = (uint16_t)(total - _len);
+      _len = 0;
+      return -1;
     }
     if (_len < (uint16_t)(n + 8u)) {
       return 0;
@@ -465,7 +375,7 @@ void DFRobot_Phovion::fillResult(sPhovionResult_t *out) {
   out->generation = rd32(payload + 20);
   out->inferenceMs = rd16(payload + 24);
   out->dtMs = rdI16(payload + 26);
-  out->model = payload[28];
+  out->model = (ePhovionModel_t)payload[28];
   out->objectCount = payload[29];
   out->flags = payload[30];
   out->reserved = payload[31];
@@ -485,7 +395,7 @@ void DFRobot_Phovion::fillResult(sPhovionResult_t *out) {
       object->points[k].y = rd16(point + 2);
       object->points[k].zMm = rd16(point + 4);
       object->points[k].confidence = point[6];
-      object->points[k].status = point[7];
+      object->points[k].status = (ePhovionPointStatus_t)point[7];
     }
     offset = (uint16_t)(offset + PHOVION_OBJECT_HEAD + (uint16_t)object->pointCount * PHOVION_POINT_SIZE);
   }
@@ -509,16 +419,20 @@ bool DFRobot_Phovion::waitCommand(uint8_t version, uint8_t expectCmd, uint8_t *p
       continue;
     }
     if (gotVersion == PHOVION_VER_AI && cmd == PHOVION_RSP_RESULT) {
-      if (checkResult(count) > 0) {
-        fillResult(&_held);
-        _heldValid = true;
-      }
       consume(length);
       continue;
     }
     if (gotVersion == version && cmd == PHOVION_RSP_ERROR) {
-      consume(length);
       _error = ePhovionRejected;
+      if (expectCmd == PHOVION_RSP_MODEL && length == 4) {
+        const int32_t status = (int32_t)rd32(_buf + 6);
+        if (status >= -10 && status <= -2) {
+          _error = ePhovionSaveFailed;
+        } else if (status == -13) {
+          _error = ePhovionTimeout;
+        }
+      }
+      consume(length);
       return false;
     }
     if (gotVersion == version && cmd == expectCmd) {
@@ -531,54 +445,6 @@ bool DFRobot_Phovion::waitCommand(uint8_t version, uint8_t expectCmd, uint8_t *p
         memcpy(payload, _buf + 6, length);
         *payloadLen = (uint8_t)length;
       }
-      consume(length);
-      return true;
-    }
-    consume(length);
-  }
-  _error = _sawCrc ? ePhovionCrc : ePhovionTimeout;
-  return false;
-}
-
-bool DFRobot_Phovion::waitBaudReply(uint32_t timeoutMs, uint8_t *cmd, uint8_t *payload, uint8_t *payloadLen) {
-  uint32_t start = millis();
-  _sawCrc = false;
-  while ((uint32_t)(millis() - start) < timeoutMs) {
-    ingest();
-    uint8_t version = 0;
-    uint8_t gotCmd = 0;
-    uint8_t count = 0;
-    uint16_t length = 0;
-    int got = nextFrame(&version, &gotCmd, &count, &length);
-    if (got == 0) {
-      delay(1);
-      continue;
-    }
-    if (got < 0) {
-      continue;
-    }
-    if (version == PHOVION_VER_AI && gotCmd == PHOVION_RSP_RESULT) {
-      if (checkResult(count) > 0) {
-        fillResult(&_held);
-        _heldValid = true;
-      }
-      consume(length);
-      continue;
-    }
-    if (version == PHOVION_VER_BAUD && gotCmd == PHOVION_RSP_ERROR) {
-      consume(length);
-      _error = ePhovionRejected;
-      return false;
-    }
-    if (version == PHOVION_VER_BAUD && (gotCmd == PHOVION_RSP_BAUD || gotCmd == PHOVION_RSP_BAUD_SWITCH)) {
-      if (length > PHOVION_MAX_REQUEST) {
-        consume(length);
-        _error = ePhovionBadFrame;
-        return false;
-      }
-      memcpy(payload, _buf + 6, length);
-      *payloadLen = (uint8_t)length;
-      *cmd = gotCmd;
       consume(length);
       return true;
     }

@@ -2,7 +2,9 @@
  * @file readDetect.ino
  * @brief Example: select object detection and print each box plus its depth points.
  * @n Wiring is the hardware connection table below. VCC is 3.3 V only.
- * @n UNO, Mega2560 and Leonardo are not supported. Baud rate cannot be changed. Use 115200 8N1.
+ * @n UNO, Mega2560 and Leonardo are not supported. This example stays at 115200 8N1.
+ * @n setDeviceBaud() stores a rate for the next power-on and is not called here.
+ * @n ESP8266 SoftwareSerial can drop long frames at 115200. Ten-person pose needs a hardware UART.
  * @n micro:bit UART pins are marked X. Raspberry Pi 4B uses a Python driver.
  * @details Flow: `Serial.begin(115200)` -> `while (!Serial);` -> open the sensor port ->
  *          `begin()` -> `setModel(eModelDetect)`. In `loop()`, `read()` until `model` is
