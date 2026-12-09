@@ -1,128 +1,173 @@
 # DFRobot_Phovion
 
-[English](./README.md)
+* [English Version](./README.md)
 
-Phovion Spatial Perception（SKU SEN0770）**P2 数据串口** 的 Arduino 主机库。用来选择手部、人体姿态或目标检测，并读取关键点的 RGB 轴向深度。不打开 USB CDC、日志串口和视频流。示例波特率固定 115200，不能在示例里修改。
+这款空间感知相机模组（SKU：SEN0770）在相机端完成手部识别、人体姿态、目标检测和深度处理，主机通过 **P2 数据串口**读取结果。模组由 RGB 传感器、ToF 传感器和 NPU 组成：它负责选择模型、执行推理、为每个关键点配对沿 RGB 光轴的 ToF 深度，并把所选模型和串口速率保存在 Flash 中。主控端不执行推理，也不自行换算深度，而是读取目标框、关键点、置信度、点状态和毫米深度。本库用于在 Arduino 等主控上驱动该相机：在 HAND、POSE、DETECT 和纯 RGBD 之间切换模型，把模型保存供下次上电使用，保存开机波特率，并读取最新结果。示例 `readHand`、`readPose`、`readDetect` 分别演示一种模型。
 
-接口是 8N1、无流控。模块 TX 是 P2 的 PD15，模块 RX 是 P2 的 PD14。VCC 只支持 3.3 V。UNO、Mega2560、Leonardo 不能使用。必须共地。
+## 产品链接 ([https://www.dfrobot.com.cn](https://www.dfrobot.com.cn))
 
-| 板型 | MCU TX 接模块 RX | MCU RX 接模块 TX |
-|------|------------------|------------------|
-| ESP8266 | 5/D6 | 4/D7（`SoftwareSerial`） |
-| ESP32 | 26/D3 | 25/D2（`Serial1`） |
-| FireBeetle M0 | `Serial1` TX | `Serial1` RX |
+SKU：SEN0770
 
-XY 是完整 480×360 源图上的 0～1000。`zMm` 是 RGB 光轴距离，单位毫米。`status` 不是 0 时，不能把 `zMm` 显示成 0 mm。`setModel()` 收到 `0x92` 只表示请求被接受，要等后续结果里的 model 变成目标模型。默认编译只保存 2 个目标和每目标 21 个点。十人姿态要把 `PHOVION_MAX_OBJECTS` 改成 10，并且用 RAM 足够的板。
+## 目录
+
+* [产品链接](#产品链接-httpswwwdfrobotcomcn)
+* [概述](#概述)
+* [库安装](#库安装)
+* [方法](#方法)
+* [兼容性](#兼容性)
+* [历史](#历史)
+* [创作者](#创作者)
+
+## 概述
+
+本库是 P2 数据串口的主机侧接口。它在手部识别、人体姿态、目标检测和纯 RGBD 之间切换相机模型，并读取最新结果：归一化 XY 坐标加上沿 RGB 光轴的深度，单位毫米。
+
+相机串口是 3.3 V TTL、8N1、无硬件流控。TX 与 RX 交叉连接，并共地。草图按相机当前使用的速率打开串口，库不会改动这个速率。
+
+两项设置在断电后保留，均由库自己写入：
+
+* `setModel()` 切换模型并保存。相机下次上电就进入该模型。
+* `setDeviceBaud()` 保存开机速率。当前连接保持原速率，直到相机断电再上电。
+
+两者都要求相机固件支持配置持久化。固件不支持时 `setModel()` 会报告保存失败，不会假装成功。
+
+所有结果都由命令 `0x10` 主动拉取。库不打开相机的周期输出，因此 `read()` 是唯一的数据通道。
+
+## 库安装
+
+1. 从 GitHub 下载库文件
+2. 解压 zip 文件
+3. 将解压后的 `DFRobot_Phovion` 文件夹移动到您的 Arduino 库目录
+4. 重启 Arduino IDE
+5. 在您的 ino 文件中包含库：`#include <DFRobot_Phovion.h>`
+
+或者，您也可以通过 Arduino 库管理器搜索 "DFRobot_Phovion" 来安装此库。
+
+示例假定相机工作在 115200 bit/s。如果相机已经保存了其它速率，请在上传前把草图里的 `deviceBaud` 改成一致的值。
 
 ## 方法
 
 ```cpp
-  /**
-   * @brief 不打开串口，也不修改波特率。
-   * @n 不打开串口，也不修改波特率。
-   * @param stream 已经按相机当前波特率打开的 UART。
-   */
-  DFRobot_Phovion(Stream &stream);
+/**
+ * @fn DFRobot_Phovion
+ * @brief 不打开串口，也不修改波特率。
+ * @n 首次调用前，请按相机当前使用的速率打开串口。
+ *    库不会对 Stream 调用 begin()，也不会切换它的速率，所以主机速率写错时表现为
+ *    lastError() == ePhovionTimeout，而不是编译错误。
+ * @param stream 已按相机当前速率打开的串口。
+ */
+DFRobot_Phovion(Stream &stream);
 
-  /**
-   * @brief 只清空接收缓冲。不探测相机，也不改任何一边的波特率。
-   * @n 只清空接收缓冲。不探测相机，也不改任何一边的波特率。
-   * @return 返回 true。调用前串口必须已经打开。
-   */
-  bool begin(void);
+/**
+ * @fn begin
+ * @brief 只清空接收缓存。不探测相机，不修改任何一侧的波特率。
+ * @n 草图启动前已在队列里的字节会被丢弃，避免上一次上电残留的应答被当成第一次请求的回答。
+ *    打开 Stream 之后调用一次。通信是否正常由下一个需要应答的调用给出，通常是 setModel() 或 read()。
+ * @return 返回 true。串口必须已经打开。
+ */
+bool begin(void);
 
-  /**
-   * @brief 请求切换 AI 模型。回包只表示请求被接受。
-   * @n 0x92 回包只表示切换请求被接受。要继续读 0x90，直到 result.model 变成目标模型。
-   *    中间的帧可能仍属于上一个模型。HAND 的左右手标签只是估计，不是跟踪编号。
-   * @param model eModelRgbd、eModelPose、eModelHand 或 eModelDetect。
-   * @return 设备回显同一个模型字节时返回 true。
-   */
-  bool setModel(uint8_t model);
+/**
+ * @fn setModel
+ * @brief 切换 AI 模型并保存，供下次上电使用。
+ * @n 在途的帧可能仍属于上一个模型。
+ *    HAND 的 label 是估计的左右手，不是跨帧身份。
+ *    eModelRgbd：停止 AI 推理。每次 read() 返回 40 字节空帧，object_count 为 0，model 字段为 0。RGB 图像和原始 ToF 数据不从本口输出。
+ *    eModelPose：人体，17 个 COCO 点，最多 10 人。
+ *    eModelHand：手部，21 点，单帧 0 到 2 只手。
+ *    eModelDetect：目标检测，新固件每个框 2 点。
+ * @param model eModelRgbd、eModelPose、eModelHand 或 eModelDetect。
+ * @retval true 请求的模型已生效且已保存，下次上电继续使用。
+ * @retval false 被拒绝、超时，或保存后读回不一致。请查看 lastError() 和 lastDeviceStatus()。
+ */
+bool setModel(ePhovionModel_t model);
 
-  /**
-   * @brief 设置结果推送的最小间隔。
-   * @n intervalMs 是两次推送 0x90 之间的最小间隔，不是保证帧率。
-   *    实际速率还受模型耗时和串口带宽限制。0 停止推送。20 到 65535 开始推送。1 到 19 在本地拒绝。
-   *    停止之后，线上已经发出的一帧 0x90 仍可能先于 0x91 到达。
-   * @param intervalMs 0，或 20 到 65535。
-   * @return 设备回显同一个间隔时返回 true。
-   */
-  bool setReportInterval(uint16_t intervalMs);
+/**
+ * @fn setDeviceBaud
+ * @brief 保存一个下次上电后使用的波特率。
+ * @n 发送 0x05 并等待 0x85。当前在用的串口速率不变，所以主机侧不需要跟着改。
+ *    只有在断电并重新上电之后，才需要把主机串口开到保存的速率。
+ *    保存的速率与已存储的值相同时返回成功，且不占用新记录。
+ *    eBaud9600、eBaud19200、eBaud38400、eBaud57600、eBaud115200、eBaud230400、eBaud460800、eBaud921600：
+ *    每个枚举值就是请求里发送的比特率，不在这个集合里的速率会在本地被拒绝。
+ * @param baud eBaud9600 到 eBaud921600。枚举值就是比特率。
+ * @retval true 0x85 状态为 0 且回显速率相同。
+ * @retval false 状态非 0 或应答超时。状态非 0 时 lastError() 为 ePhovionSaveFailed。
+ */
+bool setDeviceBaud(ePhovionBaud_t baud);
 
-  /**
-   * @brief 读取设备当前正在使用的波特率。
-   * @n 回包只是重复主机串口已经在用的波特率。主机必须已经开在这个速率上才能解析回包，所以它不能用来发现未知速率。改速率用 requestDeviceBaud()。
-   * @param baud 接收 0x82 回包里的 uint32 速率。
-   * @return 收到 4 字节的 0x82 回包时返回 true。
-   */
-  bool getDeviceBaud(uint32_t *baud);
+/**
+ * @fn read
+ * @brief 发送 0x10 并等待下一帧结果。
+ * @n 发送 0x10 后等待下一帧 0x90。取到的是当前最新结果，不是重新拍摄。
+ *    objectCount 为 0、帧长 40 字节，是成功读取，不是链路故障。
+ *    status 不为 0 的点 zMm 为 0，不能显示成 0 mm 的距离。
+ *    x、y 是完整 480x360 源图上的 0..1000 坐标。
+ * @param result 只有在合法帧能装进本次编译容量时才写入。
+ * @param timeoutMs 等待结果的时长，默认 2200 ms。
+ * @retval true 有一帧合法 0x90 写入 result。它仍可能携带上一个模型的结果。
+ * @retval false 没有收到合法帧。请按 lastError() 区分超时、CRC、溢出和非法帧。
+ */
+bool read(sPhovionResult_t *result, uint32_t timeoutMs = PHOVION_QUERY_TIMEOUT_MS);
 
-  /**
-   * @brief 请求设备切换波特率。这里不改主机串口。
-   * @n 收到 0x83 后，设备发完该帧就切换，并等待约 300 ms。
-   *    请把主机串口改到新速率，并在这个窗口内调用 confirmDeviceBaud()。
-   *    只改主机波特率不会改变设备。若回的是 0x82，说明设备本来就是这个速率，不必再确认。
-   *    新速率保存在备份寄存器里，该电源域掉电后可能回到 115200。
-   * @param baud 9600、19200、38400、57600、115200、230400、460800、921600 之一。
-   * @param previousBaud 接收切换前的速率。可以为空。
-   * @return 设备接受请求时返回 true。此时主机波特率仍未改变。
-   */
-  bool requestDeviceBaud(uint32_t baud, uint32_t *previousBaud);
+/**
+ * @fn lastError
+ * @brief 最近一次公开调用的状态。
+ * @n 需要设备返回的模型或波特率保存细节时，用 lastDeviceStatus()。
+ * @return 最近一次完成的状态。
+ */
+ePhovionError_t lastError(void);
 
-  /**
-   * @brief 确认波特率已经切换。只能在主机串口已经开到新速率之后调用。
-   * @n 只有主机串口已经开到新速率之后才能发送。等待时间是 300 ms，不是平时查询用的 2200 ms。
-   * @param baud 接收 0x82 回显的速率。可以为空。
-   * @return 设备确认新速率时返回 true。
-   */
-  bool confirmDeviceBaud(uint32_t *baud);
+/**
+ * @fn lastDeviceStatus
+ * @brief 上一次操作中设备返回的有符号错误状态。
+ * @n 一次成功调用即可清零；每次请求发出前都会重置。
+ *    模型切换时，-11 表示模型不可用，-12 表示设备忙，-13 表示切换超时。
+ *    -13 时设备可能已经保存了模型，应通过后续 read() 的 result.model 确认，不要重复下发请求。
+ *    拒绝应答没有细节码时该值为 0，此时由 lastError() 报告 ePhovionRejected。
+ * @return 设备发送的状态；应答没有细节或操作成功时返回 0。
+ */
+int32_t lastDeviceStatus(void) const;
+```
 
-  /**
-   * @brief 发送 0x10，等待下一帧结果。
-   * @n 发送 0x10 并等待下一帧 0x90。这一帧是最新结果，不是一次新的拍摄。
-   *    objectCount 为 0、整帧 40 字节，也是一次成功读取，不是链路失败。
-   *    status 不是 0 的点，zMm 为 0，不能显示成 0 mm 的距离。
-   *    x 和 y 是完整 480×360 源图上的 0 到 1000。
-   * @param result 只有合法帧能放进本次编译容量时才会写入。
-   * @param timeoutMs 等待结果的时间。默认 2200 ms。
-   * @return 一帧合法的 0x90 写入 result 时返回 true。
-   */
-  bool read(sPhovionResult_t *result, uint32_t timeoutMs = PHOVION_QUERY_TIMEOUT_MS);
+### 结果与坐标
 
-  /**
-   * @brief 取一帧已经到达的结果。这个调用不发送数据。
-   * @n 不发送。返回缓冲里已有的一帧 0x90，或等待控制命令期间缓存的最新一帧 0x90。
-   *    连续推送时要经常调用。接收缓冲只留这一次编译容量的一帧，不是大姿态帧的队列。
-   * @param result 有一帧新的合法结果时写入。
-   * @return result 被写入时返回 true。
-   */
-  bool poll(sPhovionResult_t *result);
+`objectCount` 是保存的目标数，`pointCount` 是单个目标内的关键点数。用 `generation` 区分新推理与重复结果，值相同不算新结果。`flags & PHOVION_FLAG_STALE` 置位时跳过该结果。
 
-  /**
-   * @brief 上一次已经完成的公开调用的状态。
-   * @n 成功后为 OK。TIMEOUT 表示没有回包。CRC 表示先出现校验失败。REJECTED 是没有详细原因的 0xFF 应答。
-   *    OVERFLOW 表示线上帧合法，但大于这次编译的容量。BAD_FRAME 是长度或深度与状态不配对。BAD_ARG 是本地就拒绝了参数。
-   * @return 最近一次已完成调用的状态。
-   */
-  ePhovionError_t lastError(void);
+`x`、`y` 是完整 480x360 RGB 源图上的 0..1000，像素为 `u = x * 480 / 1000`、`v = y * 360 / 1000`，不能当成 UVC 裁剪坐标。只有点状态为 `ePointValid` 时，`zMm` 才是距离。
+
+| 值 | 模型 | 含义 |
+| --- | --- | --- |
+| `0` | `eModelRgbd` | 无 AI 模型。读取返回 `objectCount` 为 0 的 40 字节空帧。RGB 图像和原始 ToF 数据不从本口输出 |
+| `1` | `eModelPose` | 人体，17 个 COCO 点，最多 10 人 |
+| `2` | `eModelHand` | 手部，21 点，单帧 0 到 2 只手 |
+| `3` | `eModelDetect` | 目标检测，当前固件每个框 2 点 |
+
+### 容量
+
+默认一次编译保存 2 个目标、每目标最多 21 点。相机返回的目标数超过本编译容量时，`read()` 报告 `ePhovionOverflow` 并保留上一次结果。10 人姿态需要把 `PHOVION_MAX_OBJECTS` 提高到 10，只适合 RAM 足够且有硬件串口的主控。草图与库必须用同一个值编译，否则两侧对结果结构体大小的理解不一致。
+
+```sh
+arduino-cli compile --fqbn esp32:esp32:firebeetle32 --library . --build-property "compiler.cpp.extra_flags=-DPHOVION_MAX_OBJECTS=10" examples/readPose
 ```
 
 ## 兼容性
 
-| 板型 | 支持 | 说明 |
-|------|------|------|
-| Arduino UNO / Mega2560 / Leonardo | 不支持 | 5 V 串口，本产品只支持 3.3 V |
-| ESP8266 | 支持 | `SoftwareSerial`，RX 4/D7，TX 5/D6 |
-| ESP32 | 支持 | `Serial1`，RX 25/D2，TX 26/D3 |
-| FireBeetle M0 | 支持 | `Serial1` |
-| micro:bit | 支持 | 接脚表里串口列为 X，示例未指定引脚 |
-| Raspberry Pi 4B | 支持 | Python 驱动，不是这个 Arduino 库 |
+| MCU                | 通过 | 未通过 | 未测试 | 备注 |
+| ------------------ |:----:|:------:|:------:| ---- |
+| FireBeetle M0      |  √   |        |        | 已用 `Serial1` 实机验证 |
+| ESP32              |      |        |   √    | 编译通过。硬件串口，10 人姿态需提高容量 |
+| ESP8266            |      |        |   √    | 编译通过。`SoftwareSerial` 在 115200 下可能丢长帧 |
+| Arduino uno        |      |        |   √    | 5 V 串口，编译期直接拒绝 |
+| Mega2560           |      |        |   √    | 5 V 串口，编译期直接拒绝 |
+| Leonardo           |      |        |   √    | 5 V 串口，编译期直接拒绝 |
+| micro:bit          |      |        |   √    | 本库没有对应接线示例 |
+| Raspberry Pi 4B    |      |        |   √    | 请改用 Python 驱动 |
 
 ## 历史
 
-- 2026/12/04 - V1.0.0 首次发布
+- 2026/12/04 - V1.0.0 版本
 
-## 致谢
+## 创作者
 
-DFRobot，2026。协议来源：Phovion P2 UART 手册，修订 R2，2026-11-19。SKU 为 SEN0770。
+Written by thdyyl(yuanlong.yu@dfrobot.com), 2026. (Welcome to our [website](https://www.dfrobot.com/))

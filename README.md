@@ -1,128 +1,177 @@
 # DFRobot_Phovion
 
-[中文版](./README_CN.md)
+* [中文版](./README_CN.md)
 
-Arduino host library for the Phovion Spatial Perception camera (SKU SEN0770) **P2 data UART**. It selects hand, body-pose, or object-detection mode and reads keypoints with RGB-axis depth. It does not open USB CDC, the log UART, or the video stream. Example baud is fixed at 115200.
+This Spatial Perception camera module (SKU: SEN0770) runs hand recognition, body pose, object detection and depth processing on the camera itself, and the host reads the results over the **P2 data UART**. The camera pairs an RGB sensor with a ToF sensor and an NPU: it selects the model, runs inference, pairs each keypoint with ToF depth along the RGB optical axis, and keeps the selected model and the UART rate in Flash. The host does not run inference or convert depth itself; it reads boxes, keypoints, confidence, point status and depth in millimeters. This library drives the camera from Arduino and similar hosts: it switches between HAND, POSE, DETECT and the plain RGBD state, saves the model for the next power-on, stores a startup baud rate, and reads the latest result. Examples `readHand`, `readPose` and `readDetect` read one model each.
 
-The port is 8N1 with no flow control. Module TX is P2 PD15 and module RX is P2 PD14. VCC is 3.3 V only. UNO, Mega2560 and Leonardo are not supported. Share ground.
+## Product Link ([https://www.dfrobot.com](https://www.dfrobot.com))
 
-| Board | MCU TX to module RX | MCU RX from module TX |
-|-------|---------------------|------------------------|
-| ESP8266 | 5/D6 | 4/D7 (`SoftwareSerial`) |
-| ESP32 | 26/D3 | 25/D2 (`Serial1`) |
-| FireBeetle M0 | `Serial1` TX | `Serial1` RX |
+SKU: SEN0770
 
-XY is 0 to 1000 on the full 480×360 source image. `zMm` is millimeters on the RGB optical axis. A point with `status` other than 0 is not a distance of 0 mm. `setModel()` is accepted when the device echoes `0x92`; wait until a later result reports the new model. The default build stores 2 objects and 21 points. Ten-person pose needs `PHOVION_MAX_OBJECTS` set to 10 and a board with enough RAM.
+## Table of Contents
+
+* [Product Link](#product-link-httpswwwdfrobotcom)
+* [Summary](#summary)
+* [Installation](#installation)
+* [Methods](#methods)
+* [Compatibility](#compatibility)
+* [History](#history)
+* [Credits](#credits)
+
+## Summary
+
+This library is the host side of the P2 data UART. It switches the camera between hand recognition, body pose, object detection and the plain RGBD state, and reads the latest result as normalized XY coordinates with RGB-axis depth in millimeters.
+
+The camera port is 3.3 V TTL, 8N1, no hardware flow control. Cross TX and RX and share ground. The sketch opens the UART at the rate the camera currently uses; the library never changes that rate.
+
+Two settings survive a power cycle, and both are written by the library itself:
+
+* `setModel()` switches the model and saves it. The camera starts in that model the next time it boots.
+* `setDeviceBaud()` saves a startup rate. The current connection keeps its rate until the camera is powered off and on again.
+
+Both need camera firmware that supports persistent configuration. Without it, `setModel()` reports a save failure instead of silently succeeding.
+
+The library pulls every result with command `0x10`. It does not enable the camera's periodic output, so `read()` is the only data path.
+
+## Installation
+
+1. Download the library from GitHub.
+2. Extract the zip file.
+3. Move the extracted `DFRobot_Phovion` folder into your Arduino libraries directory.
+4. Restart Arduino IDE.
+5. Include the library in your sketch: `#include <DFRobot_Phovion.h>`
+
+Alternatively, install the library through the Arduino Library Manager by searching for "DFRobot_Phovion".
+
+The examples assume the camera is at 115200 bit/s. If the camera has already saved another rate, change `deviceBaud` in the sketch to match before uploading.
 
 ## Methods
 
 ```cpp
-  /**
-   * @brief Does not open the serial port and does not change the baud rate.
-   * @n Does not open the serial port and does not change the baud rate.
-   * @param stream UART already begun at the baud rate the camera is using.
-   */
-  DFRobot_Phovion(Stream &stream);
+/**
+ * @fn DFRobot_Phovion
+ * @brief Does not open the serial port and does not change the baud rate.
+ * @n Open the port at the rate the camera currently uses before the first call.
+ *    The library never calls begin() on the Stream and never switches its rate, so a
+ *    wrong host rate shows up as lastError() == ePhovionTimeout, not as a compile error.
+ * @param stream UART already begun at the baud rate the camera is using.
+ */
+DFRobot_Phovion(Stream &stream);
 
-  /**
-   * @brief Clears the receive buffer only. It does not probe the camera and does not change either baud rate.
-   * @n Clears the receive buffer only. It does not probe the camera and does not change either baud rate.
-   * @return true. The port must already be open.
-   */
-  bool begin(void);
+/**
+ * @fn begin
+ * @brief Clears the receive buffer only. It does not probe the camera and does not change either baud rate.
+ * @n Bytes already queued when the sketch starts are discarded, so a reply left over from
+ *    the previous power-on cannot be mistaken for an answer to the first request.
+ *    Call it once after opening the Stream. Communication is proven by the next call that
+ *    expects a reply, normally setModel() or read().
+ * @return true. The port must already be open.
+ */
+bool begin(void);
 
-  /**
-   * @brief Request an AI model. The echo only means the request was accepted.
-   * @n The 0x92 echo only means the switch request was accepted. Keep reading 0x90 until result.model matches.
-   *    Frames in between may still belong to the previous model. A HAND label is an estimated left or right hand, not a track id.
-   * @param model eModelRgbd, eModelPose, eModelHand, or eModelDetect.
-   * @return true when the device echoes the same model byte.
-   */
-  bool setModel(uint8_t model);
+/**
+ * @fn setModel
+ * @brief Switch the AI model and save it for power-on.
+ * @n Frames already in transit may still belong to the previous model.
+ *    A HAND label is an estimated left or right hand, not a track id.
+ *    eModelRgbd: stops AI inference. Every read returns an empty 40-byte frame with object_count 0, and its model field is 0. RGB images and raw ToF data are not sent on this port.
+ *    eModelPose: body, 17 COCO points, up to 10 people.
+ *    eModelHand: hand, 21 points, 0 to 2 hands in one RGB frame.
+ *    eModelDetect: detection, 2 points per box on new firmware.
+ * @param model eModelRgbd, eModelPose, eModelHand, or eModelDetect.
+ * @retval true The requested model is active and saved. The camera starts in it at the next power-on.
+ * @retval false A rejection, a timeout, or a save that did not read back. Check lastError() and lastDeviceStatus().
+ */
+bool setModel(ePhovionModel_t model);
 
-  /**
-   * @brief Set the minimum gap between pushed results.
-   * @n intervalMs is the minimum gap between pushed 0x90 frames, not a guaranteed frame rate.
-   *    Model time and the UART bandwidth still limit the rate. 0 stops the push. 20 to 65535 starts it. 1 to 19 is rejected locally.
-   *    After a stop, one 0x90 already on the wire may arrive before 0x91.
-   * @param intervalMs 0 or 20..65535.
-   * @return true when the device echoes the same interval.
-   */
-  bool setReportInterval(uint16_t intervalMs);
+/**
+ * @fn setDeviceBaud
+ * @brief Store a baud rate that the device uses after the next power-on.
+ * @n Sends 0x05 and waits for 0x85. The UART in use stays at its current rate, so the host port is not changed.
+ *    Open the host UART at the saved rate only after power has been removed and restored.
+ *    Saving the rate that is already stored returns success and does not use another record.
+ *    eBaud9600, eBaud19200, eBaud38400, eBaud57600, eBaud115200, eBaud230400, eBaud460800, eBaud921600:
+ *    each enumerator value is the bit rate sent in the request, and a rate outside this set is rejected locally.
+ * @param baud eBaud9600 through eBaud921600. The enumerator value is the bit rate.
+ * @retval true 0x85 reported status 0 and echoed the same rate.
+ * @retval false The status was non-zero or the reply timed out. A non-zero status sets lastError() to ePhovionSaveFailed.
+ */
+bool setDeviceBaud(ePhovionBaud_t baud);
 
-  /**
-   * @brief Read the baud rate the device is using now.
-   * @n Echoes the baud this port is already using. A reply can be parsed only when the host UART is at that same rate, so this does not discover an unknown rate. Change the rate with requestDeviceBaud().
-   * @param baud Receives the uint32 rate from the 0x82 reply.
-   * @return true when a 4-byte 0x82 reply arrives.
-   */
-  bool getDeviceBaud(uint32_t *baud);
+/**
+ * @fn read
+ * @brief Send 0x10 and wait for the next result.
+ * @n Sends 0x10 and waits for the next 0x90. That frame is the latest result, not a fresh capture.
+ *    objectCount 0 and a 40-byte frame is a successful read, not a link failure.
+ *    A point with status other than 0 has zMm 0 and must not be shown as a distance of 0 mm.
+ *    x and y are 0..1000 on the full 480x360 source image.
+ * @param result Filled only when a legal frame fits this build.
+ * @param timeoutMs Positive wait for the result. Default 2200 ms.
+ * @retval true One legal 0x90 was stored in result. It may still carry the previous model.
+ * @retval false No legal frame arrived. Check lastError() for timeout, CRC, overflow or a bad frame.
+ */
+bool read(sPhovionResult_t *result, uint32_t timeoutMs = PHOVION_QUERY_TIMEOUT_MS);
 
-  /**
-   * @brief Ask the device to switch baud. The host UART is not changed here.
-   * @n After an 0x83 reply the device switches as soon as that frame is sent and waits about 300 ms.
-   *    Change the host UART to the new rate and call confirmDeviceBaud() inside that window.
-   *    Changing only the host baud does not change the device. An 0x82 reply means the device was already at this rate, so no confirm is required.
-   *    The new rate is kept in a backup register and may return to 115200 if that domain loses power.
-   * @param baud One of 9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600.
-   * @param previousBaud Receives the rate before the change. May be null.
-   * @return true when the device accepted the request. The host baud is still unchanged.
-   */
-  bool requestDeviceBaud(uint32_t baud, uint32_t *previousBaud);
+/**
+ * @fn lastError
+ * @brief Status of the last completed public call.
+ * @n Use lastDeviceStatus() for a detailed model or baud save error from the device.
+ * @return The most recent completed status.
+ */
+ePhovionError_t lastError(void);
 
-  /**
-   * @brief Confirm a baud change. Call it only after the host UART is already at the new rate.
-   * @n Send this only after the host UART is already at the new rate. The wait is 300 ms, not the normal 2200 ms query timeout.
-   * @param baud Receives the rate echoed by 0x82. May be null.
-   * @return true when the device confirms the new rate.
-   */
-  bool confirmDeviceBaud(uint32_t *baud);
+/**
+ * @fn lastDeviceStatus
+ * @brief Signed error status reported by the device during the last operation.
+ * @n Clear it by running a successful call; every request resets it before sending.
+ *    For a model change, -11 means the model is unavailable, -12 means the device is busy,
+ *    and -13 means activation timed out. With -13 the device may already have saved the
+ *    model, so check result.model in a later read() instead of repeating the request.
+ *    A reply rejection without a detail code leaves it 0, and lastError() reports
+ *    ePhovionRejected in that case.
+ * @return The status sent by the device, or 0 if the reply had no detail or the operation succeeded.
+ */
+int32_t lastDeviceStatus(void) const;
+```
 
-  /**
-   * @brief Send 0x10 and wait for the next result.
-   * @n Sends 0x10 and waits for the next 0x90. That frame is the latest result, not a fresh capture.
-   *    objectCount 0 and a 40-byte frame is a successful read, not a link failure.
-   *    A point with status other than 0 has zMm 0 and must not be shown as a distance of 0 mm.
-   *    x and y are 0..1000 on the full 480x360 source image.
-   * @param result Filled only when a legal frame fits this build.
-   * @param timeoutMs Wait for the result. Default 2200 ms.
-   * @return true when one legal 0x90 is stored in result.
-   */
-  bool read(sPhovionResult_t *result, uint32_t timeoutMs = PHOVION_QUERY_TIMEOUT_MS);
+### Result and coordinates
 
-  /**
-   * @brief Take one result that has already arrived. This call does not transmit.
-   * @n Does not transmit. Returns one 0x90 that is already in the buffer, or the latest 0x90 cached while a control command was waiting.
-   *    Call it often while streaming. The receive buffer holds one frame of this build, not a queue of large pose frames.
-   * @param result Filled when a new legal result is ready.
-   * @return true when result was written.
-   */
-  bool poll(sPhovionResult_t *result);
+`objectCount` is the number of stored objects and `pointCount` the number of keypoints inside one object. Compare `generation` to tell a new inference from a repeated one; the same value is not new. Skip a result when `flags & PHOVION_FLAG_STALE` is set.
 
-  /**
-   * @brief Status of the last completed public call.
-   * @n OK after a successful call. TIMEOUT means no reply. CRC means a checksum failed first. REJECTED is an 0xFF ack with no detail code.
-   *    OVERFLOW means the frame is legal on the wire but larger than this build. BAD_FRAME is a broken length or depth/status pair. BAD_ARG was rejected locally.
-   * @return The most recent completed status.
-   */
-  ePhovionError_t lastError(void);
+`x` and `y` are 0..1000 on the full 480x360 RGB source image, so the pixel is `u = x * 480 / 1000` and `v = y * 360 / 1000`. Do not treat them as UVC crop coordinates. Use `zMm` as a distance only when the point status is `ePointValid`.
+
+| Value | Model | Meaning |
+| --- | --- | --- |
+| `0` | `eModelRgbd` | No AI model. Reads return an empty 40-byte frame with `objectCount` 0. RGB images and raw ToF data are not sent on this port |
+| `1` | `eModelPose` | Body, 17 COCO points, up to 10 people |
+| `2` | `eModelHand` | Hand, 21 points, 0 to 2 hands in one frame |
+| `3` | `eModelDetect` | Detection, 2 points per box on current firmware |
+
+### Capacity
+
+A build stores 2 objects of up to 21 points each by default. When the camera returns more objects than the build holds, `read()` reports `ePhovionOverflow` and keeps the previous result. Ten-person pose needs `PHOVION_MAX_OBJECTS` raised to 10, which only makes sense on a board with enough RAM and a hardware UART. The sketch and the library must be built with the same value, otherwise the two sides disagree about the size of the result structure.
+
+```sh
+arduino-cli compile --fqbn esp32:esp32:firebeetle32 --library . --build-property "compiler.cpp.extra_flags=-DPHOVION_MAX_OBJECTS=10" examples/readPose
 ```
 
 ## Compatibility
 
-| Board | Support | Note |
-|-------|---------|------|
-| Arduino UNO / Mega2560 / Leonardo | No | 5 V UART. This product is 3.3 V only |
-| ESP8266 | Yes | `SoftwareSerial` RX 4/D7, TX 5/D6 |
-| ESP32 | Yes | `Serial1` RX 25/D2, TX 26/D3 |
-| FireBeetle M0 | Yes | `Serial1` |
-| micro:bit | Yes | Pin table marks UART pins as unused in the Arduino sketch |
-| Raspberry Pi 4B | Yes | Python driver, not this Arduino library |
+| MCU                | Work Well | Work Wrong | Untested | Remarks |
+| ------------------ |:---------:|:----------:|:--------:| ------- |
+| FireBeetle M0      |     √     |            |          | Verified on hardware with `Serial1` |
+| ESP32              |           |            |     √    | Compiles. Hardware UART; raise capacity for ten-person pose |
+| ESP8266            |           |            |     √    | Compiles. `SoftwareSerial` may drop long frames at 115200 |
+| Arduino uno        |           |            |     √    | 5 V UART, rejected at compile time |
+| Mega2560           |           |            |     √    | 5 V UART, rejected at compile time |
+| Leonardo           |           |            |     √    | 5 V UART, rejected at compile time |
+| micro:bit          |           |            |     √    | No example pinout in this library |
+| Raspberry Pi 4B    |           |            |     √    | Use a Python driver instead |
 
 ## History
 
-- 2026/12/04 - V1.0.0 first release
+- 2026/12/04 - V1.0.0 version
 
 ## Credits
 
-Written by DFRobot, 2026. Protocol source: Phovion P2 UART manual, revision R2, 2026-11-19. SKU SEN0770.
+Written by thdyyl(yuanlong.yu@dfrobot.com), 2026. (Welcome to our [website](https://www.dfrobot.com/))
