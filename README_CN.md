@@ -2,7 +2,7 @@
 
 * [English Version](./README.md)
 
-这款空间感知相机模组（SKU：SEN0770）在相机端完成手部识别、人体姿态、目标检测和深度处理，主机通过 **P2 数据串口**读取结果。模组由 RGB 传感器、ToF 传感器和 NPU 组成：它负责选择模型、执行推理、为每个关键点配对沿 RGB 光轴的 ToF 深度，并把所选模型和串口速率保存在 Flash 中。主控端不执行推理，也不自行换算深度，而是读取目标框、关键点、置信度、点状态和毫米深度。本库用于在 Arduino 等主控上驱动该相机：在 HAND、POSE、DETECT 和纯 RGBD 之间切换模型，把模型保存供下次上电使用，保存开机波特率，并读取最新结果。示例 `readHand`、`readPose`、`readDetect` 分别演示一种模型。
+这款空间感知传感器（SKU：SEN0770）在设备端完成手部识别、人体姿态、目标检测和深度处理，主机通过 **UART 接口（P2）**读取结果。模组由 RGB 传感器、ToF 传感器和 NPU 组成：它负责选择模型、执行推理、为每个关键点配对沿 RGB 光轴的 ToF 深度，并把所选模型和串口速率保存在 Flash 中。主控端不执行推理，也不自行换算深度，而是读取目标框、关键点、置信度、点状态和毫米深度。本库用于在 Arduino 等主控上驱动该传感器：在 HAND、POSE、DETECT 和纯 RGBD 之间切换模型，把模型保存供下次上电使用，保存开机波特率，并读取最新结果。示例 `readHand`、`readPose`、`readDetect` 分别演示一种模型。
 
 ## 产品链接 ([https://www.dfrobot.com.cn](https://www.dfrobot.com.cn))
 
@@ -20,18 +20,18 @@ SKU：SEN0770
 
 ## 概述
 
-本库是 P2 数据串口的主机侧接口。它在手部识别、人体姿态、目标检测和纯 RGBD 之间切换相机模型，并读取最新结果：归一化 XY 坐标加上沿 RGB 光轴的深度，单位毫米。
+本库是 UART 接口（P2）的主机侧接口。它在手部识别、人体姿态、目标检测和纯 RGBD 之间切换传感器模型，并读取最新结果：归一化 XY 坐标加上沿 RGB 光轴的深度，单位毫米。
 
-相机串口是 3.3 V TTL、8N1、无硬件流控。TX 与 RX 交叉连接，并共地。草图按相机当前使用的速率打开串口，库不会改动这个速率。
+传感器的 UART 接口为 3.3 V TTL、8N1、无硬件流控。TX 与 RX 交叉连接，并共地。草图按传感器当前使用的速率打开串口，库不会改动这个速率。
 
 两项设置在断电后保留，均由库自己写入：
 
-* `setModel()` 切换模型并保存。相机下次上电就进入该模型。
-* `setDeviceBaud()` 保存开机速率。当前连接保持原速率，直到相机断电再上电。
+* `setModel()` 切换模型并保存。传感器下次上电就进入该模型。
+* `setDeviceBaud()` 保存开机速率。当前连接保持原速率，直到传感器断电再上电。
 
-两者都要求相机固件支持配置持久化。固件不支持时 `setModel()` 会报告保存失败，不会假装成功。
+两者都要求传感器固件支持配置持久化。固件不支持时 `setModel()` 会报告保存失败，不会假装成功。
 
-所有结果都由命令 `0x10` 主动拉取。库不打开相机的周期输出，因此 `read()` 是唯一的数据通道。
+库通过 P2 二进制协议主动拉取结果，不会自动开启推送。整帧读取用 `read()`，只看一个点用 `readPoint()`。两者都发送命令 `0x10`。
 
 ## 库安装
 
@@ -43,24 +43,60 @@ SKU：SEN0770
 
 或者，您也可以通过 Arduino 库管理器搜索 "DFRobot_Phovion" 来安装此库。
 
-示例假定相机工作在 115200 bit/s。如果相机已经保存了其它速率，请在上传前把草图里的 `deviceBaud` 改成一致的值。
+示例假定传感器工作在 115200 bit/s。如果传感器已经保存了其它速率，请在上传前把草图里的 `deviceBaud` 改成一致的值。若首次 `setModel()` 或 `read()` 超时，先核对设备当前实际速率是否与 `deviceBaud` 一致，并检查 TX 与 RX 交叉连接、已共地；示例默认仍是 115200。
 
 ## 方法
+
+### 二进制查询与单点读取（1.1.0）
+
+使用 [readPoint 示例](examples/readPoint/readPoint.ino) 可在不切换模型、不写 Flash 的情况下读取结果。先按设备当前速率打开主控串口。若传感器当前为 230400 bps，请将示例的 `deviceBaud` 设为 230400。查询速率本身也需要双方已按相同速率通信。
+
+| 调用 | P2 请求和应答 | 输出 |
+| --- | --- | --- |
+| `getDeviceBaud(&rates)` | v1 0x06 → 0x86 | `sPhovionBaudInfo_t` 的 currentBps、savedBps。保存值 0 表示未设置 |
+| `getModel(&models)` | v2 0x14 → 0x94 | `sPhovionModelInfo_t` 的 active、saved。保存值 0xFF 表示未设置 |
+| `readPoint(0, 0, &sample)` | v2 0x10 → 0x90 | `sPhovionPointResult_t` 的 generation、captureMs、model、flags、objectCount、found 和 point |
+
+三个方法均返回 bool，失败时保留调用前的输出，用 `lastError()` 检查原因。旧固件若不支持对应请求，可能拒绝或超时。二进制请求会让当前 P2 退出 AT 模式并停止该口 AT 推送。不要在同一个串口并发发送 AT 和二进制请求。
+
+```cpp
+sPhovionPointResult_t sample;
+if (camera.readPoint(0, 0, &sample) && sample.found &&
+    !(sample.flags & PHOVION_FLAG_STALE) && sample.point.status == ePointValid) {
+  Serial.println(sample.point.zMm);
+}
+```
+
+目标和点均从 0 编号，索引上限分别为 9 和 20。有效帧没有该点时，调用返回 true，found 为 false。有点但深度无效时仍可读取 XY。每次调用独立采样，读取同一帧中的多个点请使用 `read()`。
+
+`readPoint()` 逐段解析并校验整帧 CRC，不分配完整目标数组，也不使用堆、String 或 JSON。P2 仍传输整帧。FireBeetle M0 的构建结果如下，只统计全局驱动实例和一个结果变量，另需栈、串口与运行库内存。
+
+| 配置 | 驱动实例 | 结果变量 | 合计 |
+| --- | ---: | ---: | ---: |
+| 默认容量，read | 412 B | 392 B | 804 B |
+| 默认容量，readPoint | 412 B | 20 B | 432 B |
+| 小容量，readPoint | 72 B | 20 B | 92 B |
+
+只需要单点时，可按下方命令缩小接收缓冲。两个宏要对库与草图同时生效。小容量下 `readPoint()` 仍能选取协议范围内的任意点，`read()` 遇到超出编译容量的结果会返回 ePhovionOverflow。
+
+```sh
+arduino-cli compile --fqbn DFRobot:samd:mzero_bl --library . --build-property "compiler.cpp.extra_flags=-DPHOVION_MAX_OBJECTS=1 -DPHOVION_MAX_POINTS=1" examples/readPoint
+```
 
 ```cpp
 /**
  * @fn DFRobot_Phovion
  * @brief 不打开串口，也不修改波特率。
- * @n 首次调用前，请按相机当前使用的速率打开串口。
+ * @n 首次调用前，请按传感器当前使用的速率打开串口。
  *    库不会对 Stream 调用 begin()，也不会切换它的速率，所以主机速率写错时表现为
  *    lastError() == ePhovionTimeout，而不是编译错误。
- * @param stream 已按相机当前速率打开的串口。
+ * @param stream 已按传感器当前速率打开的串口。
  */
 DFRobot_Phovion(Stream &stream);
 
 /**
  * @fn begin
- * @brief 只清空接收缓存。不探测相机，不修改任何一侧的波特率。
+ * @brief 只清空接收缓存。不探测传感器，不修改任何一侧的波特率。
  * @n 草图启动前已在队列里的字节会被丢弃，避免上一次上电残留的应答被当成第一次请求的回答。
  *    打开 Stream 之后调用一次。通信是否正常由下一个需要应答的调用给出，通常是 setModel() 或 read()。
  * @return 返回 true。串口必须已经打开。
@@ -145,7 +181,7 @@ int32_t lastDeviceStatus(void) const;
 
 ### 容量
 
-默认一次编译保存 2 个目标、每目标最多 21 点。相机返回的目标数超过本编译容量时，`read()` 报告 `ePhovionOverflow` 并保留上一次结果。10 人姿态需要把 `PHOVION_MAX_OBJECTS` 提高到 10，只适合 RAM 足够且有硬件串口的主控。草图与库必须用同一个值编译，否则两侧对结果结构体大小的理解不一致。
+默认一次编译保存 2 个目标、每目标最多 21 点。传感器返回的目标数超过本编译容量时，`read()` 报告 `ePhovionOverflow` 并保留上一次结果。10 人姿态需要把 `PHOVION_MAX_OBJECTS` 提高到 10，只适合 RAM 足够且有硬件串口的主控。草图与库必须用同一个值编译，否则两侧对结果结构体大小的理解不一致。
 
 ```sh
 arduino-cli compile --fqbn esp32:esp32:firebeetle32 --library . --build-property "compiler.cpp.extra_flags=-DPHOVION_MAX_OBJECTS=10" examples/readPose
@@ -166,6 +202,7 @@ arduino-cli compile --fqbn esp32:esp32:firebeetle32 --library . --build-property
 
 ## 历史
 
+- 2026/12/24 - V1.1.0 新增二进制模型和速率查询、低内存单点读取。
 - 2026/12/04 - V1.0.0 版本
 
 ## 创作者

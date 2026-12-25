@@ -6,8 +6,8 @@
  * @copyright Copyright (c) 2026 DFRobot Co.Ltd (http://www.dfrobot.com)
  * @license The MIT License (MIT)
  * @author [thdyyl](yuanlong.yu@dfrobot.com)
- * @version V1.0.0
- * @date 2026-12-04
+ * @version V1.1.0
+ * @date 2026-12-24
  * @url https://github.com/DFRobot/DFRobot_Phovion
  */
 
@@ -30,10 +30,12 @@
 #define PHOVION_VER_BAUD            0x01u  ///< Baud-rate command version
 #define PHOVION_VER_AI              0x02u  ///< AI result command version
 #define PHOVION_CMD_SAVE_BAUD       0x05u  ///< Save a baud rate for the next power-on
+#define PHOVION_CMD_GET_BAUD_INFO   0x06u  ///< Query current and saved baud
 #define PHOVION_CMD_GET_RESULT      0x10u  ///< Read the latest AI result
 #define PHOVION_CMD_SET_MODEL       0x12u  ///< Switch and save the AI model
 #define PHOVION_CMD_GET_BOOT_MODEL  0x14u  ///< Query the active and saved models
 #define PHOVION_RSP_SAVE_BAUD       0x85u  ///< Save status int32, then the saved baud uint32
+#define PHOVION_RSP_BAUD_INFO       0x86u  ///< Two uint32 values, current then saved
 #define PHOVION_RSP_RESULT          0x90u  ///< Latest recognition result
 #define PHOVION_RSP_MODEL           0x92u  ///< Applied and saved model number, one byte
 #define PHOVION_RSP_BOOT_MODEL      0x94u  ///< Active model byte, then saved model byte
@@ -147,6 +149,29 @@ typedef struct {
   ePhovionPointStatus_t status; /**< Point state. zMm is a distance only when this is ePointValid. */
 } sPhovionPoint_t;
 
+/** Binary P2 v1 response to 0x06. Rates are in bits per second. */
+typedef struct {
+  uint32_t currentBps;
+  uint32_t savedBps;  ///< Zero if no baud preference is stored.
+} sPhovionBaudInfo_t;
+
+/** Binary P2 v2 response to 0x14. */
+typedef struct {
+  ePhovionModel_t active;
+  uint8_t saved;  ///< Model number 0..3, or 0xFF if unset.
+} sPhovionModelInfo_t;
+
+/** One selected point from a validated result. No object array is allocated. */
+typedef struct {
+  uint32_t generation;
+  uint32_t captureMs;
+  ePhovionModel_t model;
+  uint8_t flags;
+  uint8_t objectCount;
+  bool found;             ///< False for an empty frame or missing index.
+  sPhovionPoint_t point;  ///< Check found first, then point.status for depth.
+} sPhovionPointResult_t;
+
 /**
  * @struct sPhovionObject_t
  * @brief One person, one hand, or one detection box. The list index is not a track id.
@@ -210,6 +235,21 @@ public:
    * @return true. The port must already be open.
    */
   bool begin(void);
+
+  /** Read the active and saved model without changing either one. */
+  bool getModel(sPhovionModelInfo_t *info);
+
+  /** Read both P2 rates over an already synchronized UART. */
+  bool getDeviceBaud(sPhovionBaudInfo_t *info);
+
+  /**
+   * Request a binary AI result and keep just one zero-based object/point pair.
+   * Works up to the wire limits even in a reduced-capacity build.
+   * A valid frame with no matching point returns true with found=false.
+   * A failed request leaves result unchanged.
+   */
+  bool readPoint(uint8_t objectIndex, uint8_t pointIndex, sPhovionPointResult_t *result,
+                 uint32_t timeoutMs = PHOVION_QUERY_TIMEOUT_MS);
 
   /**
    * @fn setModel
@@ -288,10 +328,13 @@ private:
   bool sendFrame(uint8_t version, uint8_t cmd, const uint8_t *payload, uint8_t length);
   void drainInput(void);
   bool receiveBytes(uint16_t size, uint32_t start, uint32_t timeoutMs);
-  int skipLargeResult(uint16_t length, uint32_t start, uint32_t timeoutMs);
+  struct PointSelector;
+  int streamResult(uint16_t length, uint32_t start, uint32_t timeoutMs, PointSelector *selector);
+  static bool validPoint(const uint8_t *point);
+  static void decodePoint(const uint8_t *point, sPhovionPoint_t *out);
   void dropByte(void);
   void consume(uint16_t payloadLen);
-  bool waitFrame(uint8_t version, uint8_t cmd, uint32_t timeoutMs);
+  bool waitFrame(uint8_t version, uint8_t cmd, uint32_t timeoutMs, PointSelector *selector = nullptr);
   int checkResult(uint8_t headerCount);
   void fillResult(sPhovionResult_t *out);
   bool verifyModel(uint8_t model);

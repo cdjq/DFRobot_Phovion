@@ -31,7 +31,7 @@ Two settings survive a power cycle, and both are written by the library itself:
 
 Both need camera firmware that supports persistent configuration. Without it, `setModel()` reports a save failure instead of silently succeeding.
 
-The library pulls every result with command `0x10`. It does not enable the camera's periodic output, so `read()` is the only data path.
+The library polls P2 with binary command `0x10`. Use `read()` for a full result or `readPoint()` for one point. Both leave automatic streaming off.
 
 ## Installation
 
@@ -43,9 +43,45 @@ The library pulls every result with command `0x10`. It does not enable the camer
 
 Alternatively, install the library through the Arduino Library Manager by searching for "DFRobot_Phovion".
 
-The examples assume the camera is at 115200 bit/s. If the camera has already saved another rate, change `deviceBaud` in the sketch to match before uploading.
+The examples assume the camera is at 115200 bit/s. If the camera has already saved another rate, change `deviceBaud` in the sketch to match before uploading. If the first `setModel()` or `read()` times out, check the rate the camera is actually running at against `deviceBaud`, and confirm TX and RX are crossed and ground is shared; the examples stay at 115200.
 
 ## Methods
+
+### Binary queries and single-point reads (1.1.0)
+
+The [readPoint example](examples/readPoint/readPoint.ino) reads the current model without writing Flash or changing modes. Open the host UART at the active camera rate first. For example, set `deviceBaud` to 230400 if P2 already uses 230400 bps. The baud query needs a working link.
+
+| Call | P2 request and reply | Output |
+| --- | --- | --- |
+| `getDeviceBaud(&rates)` | v1 0x06 → 0x86 | `sPhovionBaudInfo_t` with currentBps and savedBps. A saved value of 0 means unset |
+| `getModel(&models)` | v2 0x14 → 0x94 | `sPhovionModelInfo_t` with active and saved. A saved value of 0xFF means unset |
+| `readPoint(0, 0, &sample)` | v2 0x10 → 0x90 | `sPhovionPointResult_t` with generation, captureMs, model, flags, objectCount, found and point |
+
+These methods return bool and leave the output unchanged on failure. Check `lastError()` for details. Older firmware can reject or time out on unsupported commands. A binary request switches P2 out of AT mode and stops AT events on that port. Keep requests on one port sequential.
+
+```cpp
+sPhovionPointResult_t sample;
+if (camera.readPoint(0, 0, &sample) && sample.found &&
+    !(sample.flags & PHOVION_FLAG_STALE) && sample.point.status == ePointValid) {
+  Serial.println(sample.point.zMm);
+}
+```
+
+Object indices are 0..9 and point indices are 0..20. A valid frame without the selected point returns true with found=false. A point with invalid depth can still have useful XY. Each call issues a separate request. Use `read()` for several points from one frame.
+
+`readPoint()` checks the complete binary frame and CRC while keeping only the requested point. The wire size stays the same. It uses no heap, String or JSON. The following FireBeetle M0 build sizes cover the global driver object and one result variable. Budget separately for the stack, serial buffers and runtime.
+
+| Configuration | Driver | Result | Total |
+| --- | ---: | ---: | ---: |
+| Default read | 412 B | 392 B | 804 B |
+| Default readPoint | 412 B | 20 B | 432 B |
+| Small readPoint | 72 B | 20 B | 92 B |
+
+For point-only applications the following command shrinks the receive buffer. Apply both macros to the whole build, including the library. The small build can select any point within the wire limits. Full `read()` reports ePhovionOverflow when a result exceeds the configured capacity.
+
+```sh
+arduino-cli compile --fqbn DFRobot:samd:mzero_bl --library . --build-property "compiler.cpp.extra_flags=-DPHOVION_MAX_OBJECTS=1 -DPHOVION_MAX_POINTS=1" examples/readPoint
+```
 
 ```cpp
 /**
@@ -170,6 +206,7 @@ arduino-cli compile --fqbn esp32:esp32:firebeetle32 --library . --build-property
 
 ## History
 
+- 2026/12/24 - V1.1.0 adds binary model and baud queries and a low-memory single-point reader.
 - 2026/12/04 - V1.0.0 version
 
 ## Credits

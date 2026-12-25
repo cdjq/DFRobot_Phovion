@@ -7,8 +7,8 @@
  * @copyright Copyright (c) 2026 DFRobot Co.Ltd (http://www.dfrobot.com)
  * @license The MIT License (MIT)
  * @author [thdyyl](yuanlong.yu@dfrobot.com)
- * @version V1.0.0
- * @date 2026-12-04
+ * @version V1.1.0
+ * @date 2026-12-24
  * @url https://github.com/DFRobot/DFRobot_Phovion
  */
 
@@ -45,7 +45,12 @@ bool DFRobot_Phovion::setModel(ePhovionModel_t model) {
   return verifyModel(code);
 }
 
-bool DFRobot_Phovion::verifyModel(uint8_t model) {
+bool DFRobot_Phovion::getModel(sPhovionModelInfo_t *info) {
+  _deviceStatus = 0;
+  if (!info) {
+    _error = ePhovionBadArg;
+    return false;
+  }
   if (!sendFrame(PHOVION_VER_AI, PHOVION_CMD_GET_BOOT_MODEL, nullptr, 0) ||
       !waitFrame(PHOVION_VER_AI, PHOVION_RSP_BOOT_MODEL, PHOVION_QUERY_TIMEOUT_MS)) {
     return false;
@@ -55,10 +60,43 @@ bool DFRobot_Phovion::verifyModel(uint8_t model) {
     _error = ePhovionBadFrame;
     return false;
   }
-  if (_buf[6] != model || _buf[7] != model) {
+  info->active = (ePhovionModel_t)_buf[6];
+  info->saved = _buf[7];
+  return true;
+}
+
+bool DFRobot_Phovion::verifyModel(uint8_t model) {
+  sPhovionModelInfo_t info;
+  if (!getModel(&info)) return false;
+  if (info.active != model || info.saved != model) {
     _error = ePhovionSaveFailed;
     return false;
   }
+  return true;
+}
+
+bool DFRobot_Phovion::getDeviceBaud(sPhovionBaudInfo_t *info) {
+  _deviceStatus = 0;
+  if (!info) {
+    _error = ePhovionBadArg;
+    return false;
+  }
+  if (!sendFrame(PHOVION_VER_BAUD, PHOVION_CMD_GET_BAUD_INFO, nullptr, 0) ||
+      !waitFrame(PHOVION_VER_BAUD, PHOVION_RSP_BAUD_INFO, PHOVION_QUERY_TIMEOUT_MS)) {
+    return false;
+  }
+  if (rd16(_buf + 4) != 8) {
+    _error = ePhovionBadFrame;
+    return false;
+  }
+  const uint32_t current = rd32(_buf + 6);
+  const uint32_t saved = rd32(_buf + 10);
+  if (!baudAllowed(current) || (saved && !baudAllowed(saved))) {
+    _error = ePhovionBadFrame;
+    return false;
+  }
+  info->currentBps = current;
+  info->savedBps = saved;
   return true;
 }
 
@@ -206,7 +244,97 @@ bool DFRobot_Phovion::receiveBytes(uint16_t size, uint32_t start, uint32_t timeo
   return _len >= size;
 }
 
-int DFRobot_Phovion::skipLargeResult(uint16_t length, uint32_t start, uint32_t timeoutMs) {
+// Retain only the current field. Even a 10-person frame needs at most 32
+// bytes of scratch here. The caller receives the result only after the CRC.
+struct DFRobot_Phovion::PointSelector {
+  const uint8_t wantedObject, wantedPoint;
+  sPhovionPointResult_t result;
+  uint8_t field[PHOVION_META_SIZE];
+  uint8_t used, object, point, pointCount;
+  bool malformed;
+  enum Phase : uint8_t { Meta, Object, Point, Done } phase;
+
+  PointSelector(uint8_t i, uint8_t j)
+    : wantedObject(i), wantedPoint(j) { reset(); }
+
+  void reset() {
+    result = sPhovionPointResult_t();
+    used = object = point = pointCount = 0;
+    malformed = false;
+    phase = Meta;
+  }
+
+  void nextObject() {
+    phase = ++object == result.objectCount ? Done : Object;
+  }
+
+  void feed(uint8_t byte, uint8_t headerCount) {
+    if (malformed || phase == Done) {
+      malformed = true;
+      return;
+    }
+    field[used++] = byte;
+    if (phase == Meta) {
+      if (used < PHOVION_META_SIZE) return;
+      result.objectCount = field[29];
+      malformed = field[28] > eModelDetect || field[31] != 0 ||
+                  result.objectCount != headerCount || headerCount > PHOVION_PROTO_MAX_OBJECTS;
+      result.model = (ePhovionModel_t)field[28];
+      result.generation = rd32(field + 20);
+      result.captureMs = rd32(field + 4);
+      result.flags = field[30];
+      phase = headerCount ? Object : Done;
+    } else if (phase == Object) {
+      if (used < PHOVION_OBJECT_HEAD) return;
+      pointCount = field[11];
+      point = 0;
+      malformed = pointCount > PHOVION_PROTO_MAX_POINTS;
+      if (pointCount) phase = Point;
+      else nextObject();
+    } else {
+      if (used < PHOVION_POINT_SIZE) return;
+      malformed = !validPoint(field);
+      if (object == wantedObject && point == wantedPoint) {
+        decodePoint(field, &result.point);
+        result.found = true;
+      }
+      if (++point == pointCount) nextObject();
+    }
+    used = 0;
+  }
+};
+
+bool DFRobot_Phovion::readPoint(uint8_t objectIndex, uint8_t pointIndex,
+                                sPhovionPointResult_t *result, uint32_t timeoutMs) {
+  _deviceStatus = 0;
+  if (!result || !timeoutMs || objectIndex >= PHOVION_PROTO_MAX_OBJECTS ||
+      pointIndex >= PHOVION_PROTO_MAX_POINTS) {
+    _error = ePhovionBadArg;
+    return false;
+  }
+  PointSelector selection(objectIndex, pointIndex);
+  if (!sendFrame(PHOVION_VER_AI, PHOVION_CMD_GET_RESULT, nullptr, 0) ||
+      !waitFrame(PHOVION_VER_AI, PHOVION_RSP_RESULT, timeoutMs, &selection)) {
+    return false;
+  }
+  *result = selection.result;
+  return true;
+}
+
+bool DFRobot_Phovion::validPoint(const uint8_t *point) {
+  return point[7] <= ePointInconsistent && ((point[7] == ePointValid) == (rd16(point + 4) != 0));
+}
+
+void DFRobot_Phovion::decodePoint(const uint8_t *point, sPhovionPoint_t *out) {
+  out->x = rd16(point);
+  out->y = rd16(point + 2);
+  out->zMm = rd16(point + 4);
+  out->confidence = point[6];
+  out->status = (ePhovionPointStatus_t)point[7];
+}
+
+int DFRobot_Phovion::streamResult(uint16_t length, uint32_t start, uint32_t timeoutMs,
+                                  PointSelector *selector) {
   const uint16_t bodySize = length + 6u;
   uint16_t crc = 0xFFFFu;
   uint16_t receivedCrc = 0;
@@ -222,6 +350,7 @@ int DFRobot_Phovion::skipLargeResult(uint16_t length, uint32_t start, uint32_t t
     }
     if (i < bodySize) {
       crc = updateCrc16(crc, (uint8_t)byte);
+      if (selector && i >= 6u) selector->feed((uint8_t)byte, _buf[3]);
     } else {
       receivedCrc |= (uint16_t)byte << ((i - bodySize) * 8u);
     }
@@ -242,7 +371,8 @@ void DFRobot_Phovion::consume(uint16_t payloadLen) {
   memmove(_buf, _buf + frameSize, _len);
 }
 
-bool DFRobot_Phovion::waitFrame(uint8_t version, uint8_t cmd, uint32_t timeoutMs) {
+bool DFRobot_Phovion::waitFrame(uint8_t version, uint8_t cmd, uint32_t timeoutMs,
+                               PointSelector *selector) {
   const uint32_t start = millis();
   bool sawCrcError = false;
   while ((uint32_t)(millis() - start) < timeoutMs && receiveBytes(6, start, timeoutMs)) {
@@ -258,16 +388,23 @@ bool DFRobot_Phovion::waitFrame(uint8_t version, uint8_t cmd, uint32_t timeoutMs
       continue;
     }
 
-    if (length > PHOVION_MAX_PAYLOAD) {
-      const int skipped = skipLargeResult(length, start, timeoutMs);
-      if (skipped == 0) {
-        break;
-      }
-      if (skipped < 0) {
+    if (length > PHOVION_MAX_PAYLOAD || (selector && resultFrame)) {
+      const int status = streamResult(length, start, timeoutMs, selector);
+      if (status == 0) break;
+      if (status < 0) {
         sawCrcError = true;
+        if (selector) selector->reset();
       } else if (gotVersion == version && gotCmd == cmd) {
-        _error = ePhovionOverflow;
-        return false;
+        if (!selector) {
+          _error = ePhovionOverflow;
+          return false;
+        }
+        if (selector->malformed || selector->phase != PointSelector::Done) {
+          _error = ePhovionBadFrame;
+          return false;
+        }
+        _error = ePhovionOk;
+        return true;
       }
       continue;
     }
@@ -340,14 +477,7 @@ int DFRobot_Phovion::checkResult(uint8_t headerCount) {
     }
     for (uint8_t k = 0; k < points; ++k) {
       const uint8_t *point = payload + offset + PHOVION_OBJECT_HEAD + (uint16_t)k * PHOVION_POINT_SIZE;
-      uint16_t zMm = rd16(point + 4);
-      uint8_t status = point[7];
-      if (status > ePointInconsistent) {
-        return 0;
-      }
-      if ((status == ePointValid && zMm == 0) || (status != ePointValid && zMm != 0)) {
-        return 0;
-      }
+      if (!validPoint(point)) return 0;
     }
     offset = (uint16_t)(offset + bytes);
   }
@@ -384,11 +514,7 @@ void DFRobot_Phovion::fillResult(sPhovionResult_t *out) {
     object->pointCount = payload[offset + 11];
     for (uint8_t k = 0; k < object->pointCount; ++k) {
       const uint8_t *point = payload + offset + PHOVION_OBJECT_HEAD + (uint16_t)k * PHOVION_POINT_SIZE;
-      object->points[k].x = rd16(point);
-      object->points[k].y = rd16(point + 2);
-      object->points[k].zMm = rd16(point + 4);
-      object->points[k].confidence = point[6];
-      object->points[k].status = (ePhovionPointStatus_t)point[7];
+      decodePoint(point, &object->points[k]);
     }
     offset = (uint16_t)(offset + PHOVION_OBJECT_HEAD + (uint16_t)object->pointCount * PHOVION_POINT_SIZE);
   }

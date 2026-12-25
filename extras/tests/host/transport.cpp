@@ -191,8 +191,96 @@ static void readTenPersonFrame() {
   assert(frame.objects[9].points[16].zMm == 1);
 }
 
+static void queryBinarySettings() {
+  FakeStream s;
+  DFRobot_Phovion d(s);
+  sPhovionBaudInfo_t b = {};
+  sPhovionModelInfo_t m = {};
+  assert(!d.getDeviceBaud(nullptr) && !d.getModel(nullptr) && s.requests.empty());
+  s.responses.push_back(reply(0x86, {0,0x84,3,0,0,0xc2,1,0},0,1));
+  assert(d.getDeviceBaud(&b) && b.currentBps == 230400 && b.savedBps == 115200);
+  assert(s.requests.back()[1]==1 && s.requests.back()[2]==6 && s.requests.back().size()==8);
+  s.responses.push_back(reply(0x86,{0,0xc2,1,0,0,0,0,0},0,1));
+  assert(d.getDeviceBaud(&b) && b.currentBps==115200 && !b.savedBps);
+  for (const auto &payload : {Bytes{1,2},Bytes{0,0,0,0,0,0,0,0},Bytes{0,0x84,3,0,1,2,3,4}}) {
+    s.responses.push_back(reply(0x86,payload,0,1));
+    assert(!d.getDeviceBaud(&b) && d.lastError()==ePhovionBadFrame && b.currentBps==115200);
+  }
+  s.responses.push_back(reply(0x94,{3,0xff}));
+  assert(d.getModel(&m) && m.active==eModelDetect && m.saved==0xff);
+  assert(s.requests.back()[1]==2 && s.requests.back()[2]==0x14 && s.requests.back().size()==8);
+  s.responses.push_back(reply(0x94,{0,2}));
+  assert(d.getModel(&m) && m.active==eModelRgbd && m.saved==2);
+  s.responses.push_back(reply(0x94,{2,4}));
+  assert(!d.getModel(&m) && d.lastError()==ePhovionBadFrame && m.saved==2 && m.active==eModelRgbd);
+  s.responses.push_back(reply(0xff,{},0,1));
+  assert(!d.getDeviceBaud(&b) && d.lastError()==ePhovionRejected);
+}
+
+static void selectedPointAcrossCapacities() {
+  FakeStream s;
+  DFRobot_Phovion d(s);
+  sPhovionPointResult_t out = {};
+  assert(!d.readPoint(10,0,&out) && !d.readPoint(0,21,&out));
+  assert(!d.readPoint(0,0,nullptr) && !d.readPoint(0,0,&out,0) && s.requests.empty());
+  Bytes raw=result(33,10,21);
+  Bytes data(raw.begin()+6,raw.end()-2);
+  data[20]=97; data[4]=55; data[30]=1;
+  const Bytes last={0xe8,3,0xfa,0,0xd2,4,127,0};
+  for (size_t i=0;i<8;++i) data[data.size()-8+i]=last[i];
+  const Bytes valid=reply(0x90,data,10);
+  s.responses.push_back(valid);
+  assert(d.readPoint(9,20,&out) && out.found && out.generation==97 && out.captureMs==55);
+  assert(out.objectCount==10 && out.model==eModelPose && out.flags==1);
+  assert(out.point.x==1000 && out.point.y==250 && out.point.zMm==1234 && out.point.confidence==127);
+  assert(s.requests.back()[2]==0x10 && s.requests.back().size()==8);
+  // An invalid point after the one selected still invalidates the entire result.
+  data.back()=1;
+  s.responses.push_back(reply(0x90,data,10));
+  assert(!d.readPoint(0,0,&out) && d.lastError()==ePhovionBadFrame && out.generation==97);
+  data[data.size()-4]=data[data.size()-3]=0;
+  s.responses.push_back(reply(0x90,data,10));
+  assert(d.readPoint(9,20,&out) && out.found && out.point.status==ePointNoTimePair && !out.point.zMm);
+  s.responses.push_back(reply(0x90,data,9));
+  assert(!d.readPoint(1,1,&out) && d.lastError()==ePhovionBadFrame);
+  data.pop_back();
+  s.responses.push_back(reply(0x90,data,10));
+  assert(!d.readPoint(0,0,&out) && d.lastError()==ePhovionBadFrame);
+  auto bad=valid; bad.back()^=1;
+  s.responses.push_back(bad);
+  assert(!d.readPoint(0,0,&out,10) && d.lastError()==ePhovionCrc && out.generation==97);
+  const auto empty=result(34,0,0);
+  bad.insert(bad.end(),empty.begin(),empty.end());
+  s.responses.push_back(bad);
+  assert(d.readPoint(0,0,&out) && !out.found && !out.objectCount && !out.generation);
+  s.responses.push_back(result(35,2,0));
+  assert(d.readPoint(1,0,&out) && !out.found && out.objectCount==2);
+  s.responses.push_back(result(36,2,3));
+  assert(d.readPoint(1,3,&out) && !out.found);
+  s.responses.push_back(Bytes(valid.begin(),valid.begin()+90));
+  tick=UINT32_MAX-3;
+  assert(!d.readPoint(0,0,&out,10) && d.lastError()==ePhovionTimeout && tick==6);
+  s.responses.push_back(valid);
+  assert(d.readPoint(9,20,&out) && out.found && out.point.zMm==1234);
+}
+
 int main() {
-  readBackloggedFrames();
+  queryBinarySettings();
+  selectedPointAcrossCapacities();
+  std::cout << "sizeof driver=" << sizeof(DFRobot_Phovion) << " result=" << sizeof(sPhovionResult_t)
+            << " pointResult=" << sizeof(sPhovionPointResult_t) << " frame=" << PHOVION_MAX_FRAME << "\n";
+  if (PHOVION_MAX_OBJECTS >= 2 && PHOVION_MAX_POINTS >= 21) {
+    readBackloggedFrames();
+  } else {
+    FakeStream s;
+    DFRobot_Phovion d(s);
+    sPhovionResult_t frame = {};
+    frame.sequence = 123;
+    s.responses.push_back(result(10,2,21));
+    assert(!d.read(&frame,10) && d.lastError()==ePhovionOverflow && frame.sequence==123);
+    s.responses.push_back(result(11,1,1));
+    assert(d.read(&frame,10) && frame.sequence==11 && frame.objects[0].points[0].zMm==1);
+  }
   if (PHOVION_MAX_OBJECTS == 2) {
     recoverFromOversizedFrames();
     classifyFramesAndWriteFailures();
