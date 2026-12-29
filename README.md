@@ -48,6 +48,8 @@ Run `readPoint` to check the connection. `Phovion connected.` confirms communica
 | [readPoint](examples/readPoint/readPoint.ino) | Baud rates, active and saved modes, and point 0 of the first object | Read only |
 | [setTofMode](examples/setTofMode/setTofMode.ino) | ToF mode. Send `?` to query, `p` for precision or `a` for ambient | Queries on startup. Changes stay in RAM |
 
+`readHand`, `readPose` and `readDetect` keep the current ToF mode by default. To set it at sketch startup, change `configureTof` to `true` and set `tofMode` to `eTofPrecision` for indoor precision or `eTofAmbient` for bright light. The setting lasts until the sensor restarts. If the change fails, the sketch prints an error and continues reading recognition results.
+
 Run `readHand` and hold an open hand in view. The normalized coordinates `x` and `y` range from 0 to 1000. `zMm` gives depth in millimeters. The first three lines of this FireBeetle M0 capture show 20 of 21 points with valid depth and a wrist depth of 500 mm.
 
 ```text

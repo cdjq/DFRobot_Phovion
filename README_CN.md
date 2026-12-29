@@ -48,6 +48,8 @@ SKU：SEN0770
 | [readPoint](examples/readPoint/readPoint.ino) | 波特率、当前和开机模式、第一个目标的点 0 | 仅读取 |
 | [setTofMode](examples/setTofMode/setTofMode.ino) | ToF 测量模式。发送 `?` 查询、`p` 选择高精度、`a` 选择环境光模式 | 启动时只查询，切换不写入 Flash |
 
+`readHand`、`readPose` 和 `readDetect` 默认保留传感器当前的 ToF 模式。要在草图启动时设置模式，请将 `configureTof` 改为 `true`，并将 `tofMode` 设为 `eTofPrecision`（室内高精度）或 `eTofAmbient`（强光环境）。设置仅持续到传感器重启。若设置失败，草图会打印错误并继续读取识别结果。
+
 运行 `readHand`，向镜头摊开手掌。`x` 和 `y` 是 0～1000 的归一化坐标，`zMm` 表示深度，单位为毫米。以下是 M0 实测一帧的前三行。21 个点中有 20 个深度有效，手腕深度为 500 mm。
 
 ```text

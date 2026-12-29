@@ -37,6 +37,10 @@ DFRobot_Phovion phovion(Serial1);
 #endif
 
 static const uint32_t deviceBaud = 115200; // Match the sensor baud rate.
+// Set configureTof to true to apply the mode once at startup, until the sensor restarts.
+static const bool configureTof = false;
+static const ePhovionTofMode_t tofMode = eTofPrecision; // eTofPrecision indoors, eTofAmbient in bright light.
+
 static bool modelReady = false;
 static uint32_t lastGeneration = 0;
 static bool haveGeneration = false;
@@ -88,6 +92,13 @@ void setup(void) {
     Serial.print(", deviceStatus=");
     Serial.println(phovion.lastDeviceStatus());
     Serial.println("Check UART wiring, device baud and firmware, then restart this sketch.");
+    return;
+  }
+  if (configureTof && !phovion.setTofMode(tofMode)) {
+    Serial.print("setTofMode failed, error=");
+    Serial.print((int)phovion.lastError());
+    Serial.print(", deviceStatus=");
+    Serial.println(phovion.lastDeviceStatus());
   }
 }
 
