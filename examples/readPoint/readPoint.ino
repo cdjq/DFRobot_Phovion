@@ -1,24 +1,39 @@
 /*!
  * @file readPoint.ino
- * @brief Read one point via P2 without saving settings or allocating a full result.
- * @details Connect P2 TX to RX, P2 RX to TX and share GND (3.3 V TTL).
- *          ESP32 RX=25 TX=26. FireBeetle M0 uses Serial1.
- * @license MIT
+ * @brief Read the first keypoint of the first object without changing any settings.
+ * @details The Serial Monitor shows the current mode and baud rate,
+ *          then x and y (0 to 1000), confidence (%) and depth in mm.
+ *          If the point has no valid depth, the sketch prints depth=none.
+ * @copyright   Copyright (c) 2026 DFRobot Co.Ltd (http://www.dfrobot.com)
+ * @license     The MIT License (MIT)
+ * @author [thdyyl](yuanlong.yu@dfrobot.com)
+ * @version  V1.0.0
+ * @date  2026-12-04
+ * @url https://github.com/DFRobot/DFRobot_Phovion
  */
+
+/* ---------------------------------------------------------------------------------------------------------------------
+ * Hardware connection table. TX and RX support 3.3 V logic only.
+ * Connect VCC according to the sensor supply specifications.
+ *    Sensor Pin |        MCU Pin        | ESP8266 |   ESP32   | FireBeetle M0 | microbit |
+ *     GND       |          GND           |   GND   |    GND    |      GND      |    X     |
+ *     RX        |        MCU TX          |  5/D6   |   26/D3   |  Serial1 TX1  |    X     |
+ *     TX        |        MCU RX          |  4/D7   |   25/D2   |  Serial1 RX1  |    X     |
+ * ----------------------------------------------------------------------------------------------------------------------*/
+
 #include <DFRobot_Phovion.h>
 
 #if defined(__AVR__)
-#error "Use a supported 3.3 V host with a separate sensor UART."
+#error "Use a separate UART with 3.3 V logic."
 #elif defined(ESP8266)
 #include <SoftwareSerial.h>
 SoftwareSerial phovionSerial(4, 5);
-DFRobot_Phovion camera(phovionSerial);
+DFRobot_Phovion sensor(phovionSerial);
 #else
-DFRobot_Phovion camera(Serial1);
+DFRobot_Phovion sensor(Serial1);
 #endif
 
-// Match the rate already active on P2. Set this to 230400 for a camera at 230400.
-static const uint32_t deviceBaud = 115200;
+static const uint32_t deviceBaud = 115200; // Match the sensor baud rate.
 static sPhovionPointResult_t samplePoint;
 
 void setup() {
@@ -32,45 +47,65 @@ void setup() {
 #else
   Serial1.begin(deviceBaud);
 #endif
-  camera.begin();
+  while (!sensor.begin()) {
+    Serial.print("Phovion initialization failed, error=");
+    Serial.println((int)sensor.lastError());
+    Serial.println("Check power, TX/RX, GND and baud rate. Retrying...");
+    delay(1000);
+  }
+  Serial.println("Phovion connected.");
   sPhovionBaudInfo_t rates;
-  if (camera.getDeviceBaud(&rates)) {
-    Serial.print("P2 current/saved bps: ");
+  if (sensor.getBaud(&rates)) {
+    Serial.print("UART current/saved bps: ");
     Serial.print(rates.currentBps);
     Serial.print('/');
     Serial.println(rates.savedBps);
   } else {
-    Serial.println("Check P2 baud, wiring and firmware.");
+    Serial.println("Check UART baud, wiring and firmware.");
   }
   sPhovionModelInfo_t models;
-  if (camera.getModel(&models)) {
+  if (sensor.getMode(&models)) {
     Serial.print("Active/saved model: ");
     Serial.print((int)models.active);
     Serial.print('/');
     Serial.println((int)models.saved);
+  } else {
+    Serial.print("getMode failed, error=");
+    Serial.println((int)sensor.lastError());
   }
 }
 
 void loop() {
-  // DETECT box center, HAND wrist or POSE nose for object zero.
-  if (!camera.readPoint(0, 0, &samplePoint)) {
-    Serial.print("Read error: ");
-    Serial.println((int)camera.lastError());
+  // Point 0 is the wrist, nose or box center, depending on the active mode.
+  if (!sensor.readPoint(/*objectIndex=*/0, /*pointIndex=*/0, &samplePoint)) {
+    if (sensor.lastError() == ePhovionTimeout) {
+      Serial.println("No reply. Check sensor power, TX/RX, GND and baud rate.");
+    } else {
+      Serial.print("Read error: ");
+      Serial.println((int)sensor.lastError());
+    }
   } else if (samplePoint.flags & PHOVION_FLAG_STALE) {
     Serial.println("Stale frame");
   } else if (!samplePoint.found) {
     Serial.println("No matching point");
   } else {
     const sPhovionPoint_t &p = samplePoint.point;
-    Serial.print("x/1000=");
+    Serial.print("point 0 ");
+    if (samplePoint.model == eModeHand) Serial.print("wrist ");
+    if (samplePoint.model == eModePose) Serial.print("nose ");
+    if (samplePoint.model == eModeDetect) Serial.print("center ");
+    Serial.print("x=");
     Serial.print(p.x);
-    Serial.print(" y/1000=");
+    Serial.print(" y=");
     Serial.print(p.y);
+    Serial.print(" confidence=");
+    Serial.print(p.confidence);
+    Serial.print("%");
     if (p.status == ePointValid) {
       Serial.print(" zMm=");
       Serial.println(p.zMm);
     } else {
-      Serial.println(" depth unavailable");
+      Serial.println(" depth=none");
     }
   }
   delay(100);

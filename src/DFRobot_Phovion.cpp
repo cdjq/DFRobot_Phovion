@@ -1,14 +1,12 @@
 /**
  * @file DFRobot_Phovion.cpp
- * @brief Phovion P2 UART master. Frames are parsed field by field, never cast onto a struct.
- * @details CRC, framing, and little-endian reads stay inside this file.
- * @n Results are pulled with command 0x10 only. A 0x90 that arrives while a control
- *    reply is pending is validated and discarded instead of being taken as that reply.
+ * @brief UART communication with the Phovion 3D AI sensor.
+ * @details Handles sensor settings and reads recognition results.
  * @copyright Copyright (c) 2026 DFRobot Co.Ltd (http://www.dfrobot.com)
  * @license The MIT License (MIT)
  * @author [thdyyl](yuanlong.yu@dfrobot.com)
- * @version V1.1.0
- * @date 2026-12-24
+ * @version V1.0.0
+ * @date 2026-12-04
  * @url https://github.com/DFRobot/DFRobot_Phovion
  */
 
@@ -20,16 +18,14 @@ DFRobot_Phovion::DFRobot_Phovion(Stream &stream)
 }
 
 bool DFRobot_Phovion::begin(void) {
-  drainInput();
-  _error = ePhovionOk;
-  _deviceStatus = 0;
-  return true;
+  sPhovionModelInfo_t info;
+  return getMode(&info);
 }
 
-bool DFRobot_Phovion::setModel(ePhovionModel_t model) {
+bool DFRobot_Phovion::setMode(ePhovionModel_t mode) {
   _deviceStatus = 0;
-  const uint8_t code = (uint8_t)model;
-  if (code > eModelDetect) {
+  const uint8_t code = (uint8_t)mode;
+  if (code > eModeDetect) {
     _error = ePhovionBadArg;
     return false;
   }
@@ -45,7 +41,7 @@ bool DFRobot_Phovion::setModel(ePhovionModel_t model) {
   return verifyModel(code);
 }
 
-bool DFRobot_Phovion::getModel(sPhovionModelInfo_t *info) {
+bool DFRobot_Phovion::getMode(sPhovionModelInfo_t *info) {
   _deviceStatus = 0;
   if (!info) {
     _error = ePhovionBadArg;
@@ -55,8 +51,8 @@ bool DFRobot_Phovion::getModel(sPhovionModelInfo_t *info) {
       !waitFrame(PHOVION_VER_AI, PHOVION_RSP_BOOT_MODEL, PHOVION_QUERY_TIMEOUT_MS)) {
     return false;
   }
-  if (rd16(_buf + 4) != 2 || _buf[6] > eModelDetect ||
-      (_buf[7] > eModelDetect && _buf[7] != 0xFFu)) {
+  if (rd16(_buf + 4) != 2 || _buf[6] > eModeDetect ||
+      (_buf[7] > eModeDetect && _buf[7] != 0xFFu)) {
     _error = ePhovionBadFrame;
     return false;
   }
@@ -67,7 +63,7 @@ bool DFRobot_Phovion::getModel(sPhovionModelInfo_t *info) {
 
 bool DFRobot_Phovion::verifyModel(uint8_t model) {
   sPhovionModelInfo_t info;
-  if (!getModel(&info)) return false;
+  if (!getMode(&info)) return false;
   if (info.active != model || info.saved != model) {
     _error = ePhovionSaveFailed;
     return false;
@@ -75,7 +71,7 @@ bool DFRobot_Phovion::verifyModel(uint8_t model) {
   return true;
 }
 
-bool DFRobot_Phovion::getDeviceBaud(sPhovionBaudInfo_t *info) {
+bool DFRobot_Phovion::getBaud(sPhovionBaudInfo_t *info) {
   _deviceStatus = 0;
   if (!info) {
     _error = ePhovionBadArg;
@@ -100,7 +96,103 @@ bool DFRobot_Phovion::getDeviceBaud(sPhovionBaudInfo_t *info) {
   return true;
 }
 
-bool DFRobot_Phovion::setDeviceBaud(ePhovionBaud_t baud) {
+bool DFRobot_Phovion::getDetectLabelName(uint16_t label, char *name, size_t size) {
+  _deviceStatus = 0;
+  if (!name || size < 2u) {
+    _error = ePhovionBadArg;
+    return false;
+  }
+  const uint8_t request[] = {(uint8_t)label, (uint8_t)(label >> 8)};
+  if (!sendFrame(PHOVION_VER_AI, PHOVION_CMD_GET_LABEL, request, sizeof(request)) ||
+      !waitFrame(PHOVION_VER_AI, PHOVION_RSP_LABEL, PHOVION_QUERY_TIMEOUT_MS)) {
+    return false;
+  }
+  const uint16_t length = rd16(_buf + 4);
+  if (length < 3u || length > 2u + PHOVION_LABEL_SIZE - 1u || rd16(_buf + 6) != label) {
+    _error = ePhovionBadFrame;
+    return false;
+  }
+  const size_t chars = length - 2u;
+  for (size_t i = 0; i < chars; ++i) {
+    const uint8_t c = _buf[8 + i];
+    if (!(('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+          ('0' <= c && c <= '9') || c == ' ' || c == '_' || c == '-')) {
+      _error = ePhovionBadFrame;
+      return false;
+    }
+  }
+  if (chars >= size) {
+    _error = ePhovionOverflow;
+    return false;
+  }
+  memcpy(name, _buf + 8, chars);
+  name[chars] = '\0';
+  return true;
+}
+
+bool DFRobot_Phovion::requestSetting(uint8_t cmd, uint8_t response, const uint8_t *value,
+                                      uint32_t timeoutMs) {
+  if (!sendFrame(PHOVION_VER_AI, cmd, value, value ? 1u : 0u) ||
+      !waitFrame(PHOVION_VER_AI, response, timeoutMs)) {
+    return false;
+  }
+  if (rd16(_buf + 4) != 1u || (value && _buf[6] != *value)) {
+    _error = ePhovionBadFrame;
+    return false;
+  }
+  return true;
+}
+
+bool DFRobot_Phovion::setDetectConfidence(uint8_t percent) {
+  _deviceStatus = 0;
+  if (percent < 5 || percent > 95) {
+    _error = ePhovionBadArg;
+    return false;
+  }
+  return requestSetting(PHOVION_CMD_SET_SCORE, PHOVION_RSP_SCORE_SET, &percent);
+}
+
+bool DFRobot_Phovion::getDetectConfidence(uint8_t *percent) {
+  _deviceStatus = 0;
+  if (!percent) {
+    _error = ePhovionBadArg;
+    return false;
+  }
+  if (!requestSetting(PHOVION_CMD_GET_SCORE, PHOVION_RSP_SCORE, nullptr)) return false;
+  if (_buf[6] < 5 || _buf[6] > 95) {
+    _error = ePhovionBadFrame;
+    return false;
+  }
+  *percent = _buf[6];
+  return true;
+}
+
+bool DFRobot_Phovion::getTofMode(ePhovionTofMode_t *mode) {
+  _deviceStatus = 0;
+  if (!mode) {
+    _error = ePhovionBadArg;
+    return false;
+  }
+  if (!requestSetting(PHOVION_CMD_GET_TOF_MODE, PHOVION_RSP_TOF_MODE, nullptr)) return false;
+  if (_buf[6] != eTofPrecision && _buf[6] != eTofAmbient) {
+    _error = ePhovionBadFrame;
+    return false;
+  }
+  *mode = (ePhovionTofMode_t)_buf[6];
+  return true;
+}
+
+bool DFRobot_Phovion::setTofMode(ePhovionTofMode_t mode) {
+  _deviceStatus = 0;
+  if (mode != eTofPrecision && mode != eTofAmbient) {
+    _error = ePhovionBadArg;
+    return false;
+  }
+  const uint8_t value = (uint8_t)mode;
+  return requestSetting(PHOVION_CMD_SET_TOF_MODE, PHOVION_RSP_TOF_MODE_SET, &value, PHOVION_TOF_SWITCH_MS);
+}
+
+bool DFRobot_Phovion::setBaud(ePhovionBaud_t baud) {
   _deviceStatus = 0;
   const uint32_t rate = (uint32_t)baud;
   if (!baudAllowed(rate)) {
@@ -126,14 +218,14 @@ bool DFRobot_Phovion::setDeviceBaud(ePhovionBaud_t baud) {
   return true;
 }
 
-bool DFRobot_Phovion::read(sPhovionResult_t *result, uint32_t timeoutMs) {
+bool DFRobot_Phovion::getResult(sPhovionResult_t *result) {
   _deviceStatus = 0;
-  if (result == nullptr || timeoutMs == 0) {
+  if (result == nullptr) {
     _error = ePhovionBadArg;
     return false;
   }
   if (!sendFrame(PHOVION_VER_AI, PHOVION_CMD_GET_RESULT, nullptr, 0) ||
-      !waitFrame(PHOVION_VER_AI, PHOVION_RSP_RESULT, timeoutMs)) {
+      !waitFrame(PHOVION_VER_AI, PHOVION_RSP_RESULT, PHOVION_QUERY_TIMEOUT_MS)) {
     return false;
   }
   const int checked = checkResult(_buf[3]);
@@ -213,7 +305,7 @@ bool DFRobot_Phovion::sendFrame(uint8_t version, uint8_t cmd, const uint8_t *pay
   frame[6u + length] = (uint8_t)crc;
   frame[7u + length] = (uint8_t)(crc >> 8);
 
-  // P2 replies carry no request ID. Discard bytes already waiting before the new request.
+  // UART replies carry no request ID. Discard bytes already waiting before the new request.
   drainInput();
   if (_stream.write(frame, 8u + length) != 8u + length) {
     _error = ePhovionWriteFailed;
@@ -277,7 +369,7 @@ struct DFRobot_Phovion::PointSelector {
     if (phase == Meta) {
       if (used < PHOVION_META_SIZE) return;
       result.objectCount = field[29];
-      malformed = field[28] > eModelDetect || field[31] != 0 ||
+      malformed = field[28] > eModeDetect || field[31] != 0 ||
                   result.objectCount != headerCount || headerCount > PHOVION_PROTO_MAX_OBJECTS;
       result.model = (ePhovionModel_t)field[28];
       result.generation = rd32(field + 20);
@@ -305,16 +397,16 @@ struct DFRobot_Phovion::PointSelector {
 };
 
 bool DFRobot_Phovion::readPoint(uint8_t objectIndex, uint8_t pointIndex,
-                                sPhovionPointResult_t *result, uint32_t timeoutMs) {
+                                sPhovionPointResult_t *result) {
   _deviceStatus = 0;
-  if (!result || !timeoutMs || objectIndex >= PHOVION_PROTO_MAX_OBJECTS ||
+  if (result == nullptr || objectIndex >= PHOVION_PROTO_MAX_OBJECTS ||
       pointIndex >= PHOVION_PROTO_MAX_POINTS) {
     _error = ePhovionBadArg;
     return false;
   }
   PointSelector selection(objectIndex, pointIndex);
   if (!sendFrame(PHOVION_VER_AI, PHOVION_CMD_GET_RESULT, nullptr, 0) ||
-      !waitFrame(PHOVION_VER_AI, PHOVION_RSP_RESULT, timeoutMs, &selection)) {
+      !waitFrame(PHOVION_VER_AI, PHOVION_RSP_RESULT, PHOVION_QUERY_TIMEOUT_MS, &selection)) {
     return false;
   }
   *result = selection.result;
@@ -325,11 +417,15 @@ bool DFRobot_Phovion::validPoint(const uint8_t *point) {
   return point[7] <= ePointInconsistent && ((point[7] == ePointValid) == (rd16(point + 4) != 0));
 }
 
+uint8_t DFRobot_Phovion::confidencePercent(uint8_t raw) {
+  return (uint8_t)(((uint16_t)raw * 100u) / 255u);
+}
+
 void DFRobot_Phovion::decodePoint(const uint8_t *point, sPhovionPoint_t *out) {
   out->x = rd16(point);
   out->y = rd16(point + 2);
   out->zMm = rd16(point + 4);
-  out->confidence = point[6];
+  out->confidence = confidencePercent(point[6]);
   out->status = (ePhovionPointStatus_t)point[7];
 }
 
@@ -380,10 +476,12 @@ bool DFRobot_Phovion::waitFrame(uint8_t version, uint8_t cmd, uint32_t timeoutMs
     const uint8_t gotCmd = _buf[2];
     const uint16_t length = rd16(_buf + 4);
     const bool resultFrame = gotVersion == PHOVION_VER_AI && gotCmd == PHOVION_RSP_RESULT;
+    const bool labelFrame = gotVersion == PHOVION_VER_AI && gotCmd == PHOVION_RSP_LABEL;
+    const uint16_t controlLimit = labelFrame ? 2u + PHOVION_LABEL_SIZE - 1u : PHOVION_MAX_REQUEST;
     if (_buf[0] != PHOVION_DEV_SOF ||
         (gotVersion != PHOVION_VER_BAUD && gotVersion != PHOVION_VER_AI) ||
         length > PHOVION_PROTO_MAX_PAYLOAD ||
-        (!resultFrame && length > PHOVION_MAX_REQUEST)) {
+        (!resultFrame && length > controlLimit)) {
       dropByte();
       continue;
     }
@@ -457,7 +555,7 @@ int DFRobot_Phovion::checkResult(uint8_t headerCount) {
   uint8_t model = payload[28];
   uint8_t objectCount = payload[29];
   uint8_t reserved = payload[31];
-  if (model > eModelDetect || objectCount > PHOVION_PROTO_MAX_OBJECTS || objectCount != headerCount || reserved != 0) {
+  if (model > eModeDetect || objectCount > PHOVION_PROTO_MAX_OBJECTS || objectCount != headerCount || reserved != 0) {
     return 0;
   }
   bool fits = objectCount <= PHOVION_MAX_OBJECTS;
@@ -510,7 +608,7 @@ void DFRobot_Phovion::fillResult(sPhovionResult_t *out) {
     object->x2 = rd16(payload + offset + 4);
     object->y2 = rd16(payload + offset + 6);
     object->label = rd16(payload + offset + 8);
-    object->confidence = payload[offset + 10];
+    object->confidence = confidencePercent(payload[offset + 10]);
     object->pointCount = payload[offset + 11];
     for (uint8_t k = 0; k < object->pointCount; ++k) {
       const uint8_t *point = payload + offset + PHOVION_OBJECT_HEAD + (uint16_t)k * PHOVION_POINT_SIZE;

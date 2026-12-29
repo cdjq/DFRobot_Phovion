@@ -1,13 +1,12 @@
 /**
  * @file DFRobot_Phovion.h
- * @brief Host library for the Phovion Spatial Perception P2 data UART.
- * @details The caller opens the UART. begin() only clears the receive buffer.
- * @n read() requests and returns one result. The library does not enable pushed results.
+ * @brief Arduino library for the Phovion 3D AI sensor.
+ * @details Read hand, body and object positions over a 3.3 V UART.
  * @copyright Copyright (c) 2026 DFRobot Co.Ltd (http://www.dfrobot.com)
  * @license The MIT License (MIT)
  * @author [thdyyl](yuanlong.yu@dfrobot.com)
- * @version V1.1.0
- * @date 2026-12-24
+ * @version V1.0.0
+ * @date 2026-12-04
  * @url https://github.com/DFRobot/DFRobot_Phovion
  */
 
@@ -34,11 +33,22 @@
 #define PHOVION_CMD_GET_RESULT      0x10u  ///< Read the latest AI result
 #define PHOVION_CMD_SET_MODEL       0x12u  ///< Switch and save the AI model
 #define PHOVION_CMD_GET_BOOT_MODEL  0x14u  ///< Query the active and saved models
+#define PHOVION_CMD_GET_LABEL       0x15u  ///< Query a detection class name
+#define PHOVION_CMD_GET_SCORE       0x16u  ///< Read the detection threshold
+#define PHOVION_CMD_SET_SCORE       0x17u  ///< Set the detection threshold
+#define PHOVION_CMD_GET_TOF_MODE    0x18u  ///< Read the ToF mode
+#define PHOVION_CMD_SET_TOF_MODE    0x19u  ///< Set the ToF mode
 #define PHOVION_RSP_SAVE_BAUD       0x85u  ///< Save status int32, then the saved baud uint32
 #define PHOVION_RSP_BAUD_INFO       0x86u  ///< Two uint32 values, current then saved
 #define PHOVION_RSP_RESULT          0x90u  ///< Latest recognition result
 #define PHOVION_RSP_MODEL           0x92u  ///< Applied and saved model number, one byte
 #define PHOVION_RSP_BOOT_MODEL      0x94u  ///< Active model byte, then saved model byte
+#define PHOVION_RSP_LABEL           0x95u  ///< Class index followed by the name
+#define PHOVION_RSP_SCORE           0x96u  ///< Current threshold in percent
+#define PHOVION_RSP_SCORE_SET       0x97u  ///< Applied threshold in percent
+#define PHOVION_RSP_TOF_MODE        0x98u  ///< Running ToF mode
+#define PHOVION_RSP_TOF_MODE_SET    0x99u  ///< Confirmed ToF mode
+#define PHOVION_LABEL_SIZE          16u    ///< Buffer size for a class name including the terminator
 #define PHOVION_RSP_ERROR           0xFFu  ///< Rejection, optionally with an int32 status
 #define PHOVION_META_SIZE           32u    ///< Fixed result-info size inside a 0x90 payload
 #define PHOVION_OBJECT_HEAD         12u    ///< Bytes in one object header
@@ -47,7 +57,7 @@
 #define PHOVION_PROTO_MAX_POINTS    21u    ///< Largest point_count the device may send
 #define PHOVION_PROTO_MAX_PAYLOAD   (PHOVION_META_SIZE + PHOVION_PROTO_MAX_OBJECTS * (PHOVION_OBJECT_HEAD + PHOVION_PROTO_MAX_POINTS * PHOVION_POINT_SIZE))  ///< Largest payload the protocol may send
 #ifndef PHOVION_MAX_OBJECTS
-#define PHOVION_MAX_OBJECTS         2u     ///< Objects stored by this build; raise for 10-person pose
+#define PHOVION_MAX_OBJECTS         10u    ///< Objects stored per frame. HAND returns up to 2, POSE 10 and DETECT 4.
 #endif
 #ifndef PHOVION_MAX_POINTS
 #define PHOVION_MAX_POINTS          21u    ///< Points stored per object by this build
@@ -62,6 +72,7 @@
 #define PHOVION_MAX_PAYLOAD         (PHOVION_META_SIZE + PHOVION_MAX_OBJECTS * (PHOVION_OBJECT_HEAD + PHOVION_MAX_POINTS * PHOVION_POINT_SIZE))  ///< Largest payload this build can hold
 #define PHOVION_MAX_FRAME           (PHOVION_MAX_PAYLOAD + 8u)  ///< Largest full frame this build can hold
 #define PHOVION_QUERY_TIMEOUT_MS    2200u  ///< Wait for a normal command reply
+#define PHOVION_TOF_SWITCH_MS       8000u  ///< Allow USB drain, ToF reconfiguration and final response
 #define PHOVION_CONFIG_SAVE_MS      6000u  ///< Allows a Flash bank rotation
 #define PHOVION_MODEL_SWITCH_MS    8000u  ///< Allows Flash verification and model activation
 #define PHOVION_BAUD_SAVE_MS        PHOVION_CONFIG_SAVE_MS  ///< Baud save timeout
@@ -96,18 +107,88 @@ typedef enum {
 
 /**
  * @enum ePhovionModel_t
- * @brief UART model number. This is not the firmware-internal model id.
+ * @brief Recognition modes for setMode().
  */
 typedef enum : uint8_t {
-  eModelRgbd = 0,   /**< No AI model. The result stays empty: object_count 0, 40-byte frame. RGB and ToF are not sent on this port. */
-  eModelPose = 1,   /**< Body, 17 COCO points, up to 10 people. */
-  eModelHand = 2,   /**< Hand, 21 points, 0 to 2 hands in one RGB frame. */
-  eModelDetect = 3, /**< Detection. New firmware sends 2 points per box. */
+  eModeRgbd = 0,   /**< AI off. The UART returns no objects or image data. */
+  eModePose = 1,   /**< Up to 10 people with 17 points each. */
+  eModeHand = 2,   /**< Up to 2 hands with 21 points each. */
+  eModeDetect = 3, /**< Up to 4 detection boxes with a center and a nearest point. */
 } ePhovionModel_t;
 
 /**
+ * @enum ePhovionHandPoint_t
+ * @brief HAND point indices. Each finger runs from its base to its tip.
+ */
+typedef enum : uint8_t {
+  eHandWrist = 0,           /**< Wrist. */
+  eHandThumbCMC = 1,        /**< Thumb base at the palm (CMC). */
+  eHandThumbMCP = 2,        /**< Thumb knuckle (MCP). */
+  eHandThumbIP = 3,         /**< Thumb joint near the tip (IP). */
+  eHandThumbTip = 4,        /**< Thumb tip. */
+  eHandIndexMCP = 5,        /**< Index finger knuckle (MCP). */
+  eHandIndexPIP = 6,        /**< Index finger middle joint (PIP). */
+  eHandIndexDIP = 7,        /**< Index finger joint near the tip (DIP). */
+  eHandIndexTip = 8,        /**< Index fingertip. */
+  eHandMiddleMCP = 9,       /**< Middle finger knuckle (MCP). */
+  eHandMiddlePIP = 10,      /**< Middle finger middle joint (PIP). */
+  eHandMiddleDIP = 11,      /**< Middle finger joint near the tip (DIP). */
+  eHandMiddleTip = 12,      /**< Middle fingertip. */
+  eHandRingMCP = 13,        /**< Ring finger knuckle (MCP). */
+  eHandRingPIP = 14,        /**< Ring finger middle joint (PIP). */
+  eHandRingDIP = 15,        /**< Ring finger joint near the tip (DIP). */
+  eHandRingTip = 16,        /**< Ring fingertip. */
+  eHandLittleMCP = 17,      /**< Little finger knuckle (MCP). */
+  eHandLittlePIP = 18,      /**< Little finger middle joint (PIP). */
+  eHandLittleDIP = 19,      /**< Little finger joint near the tip (DIP). */
+  eHandLittleTip = 20,      /**< Little fingertip. */
+} ePhovionHandPoint_t;
+
+/**
+ * @enum ePhovionPosePoint_t
+ * @brief POSE point indices. Left and right refer to the person's own left and right.
+ */
+typedef enum : uint8_t {
+  ePoseNose = 0,            /**< Nose. */
+  ePoseLeftEye = 1,         /**< Left eye. */
+  ePoseRightEye = 2,        /**< Right eye. */
+  ePoseLeftEar = 3,         /**< Left ear. */
+  ePoseRightEar = 4,        /**< Right ear. */
+  ePoseLeftShoulder = 5,    /**< Left shoulder. */
+  ePoseRightShoulder = 6,   /**< Right shoulder. */
+  ePoseLeftElbow = 7,       /**< Left elbow. */
+  ePoseRightElbow = 8,      /**< Right elbow. */
+  ePoseLeftWrist = 9,       /**< Left wrist. */
+  ePoseRightWrist = 10,     /**< Right wrist. */
+  ePoseLeftHip = 11,        /**< Left hip. */
+  ePoseRightHip = 12,       /**< Right hip. */
+  ePoseLeftKnee = 13,       /**< Left knee. */
+  ePoseRightKnee = 14,      /**< Right knee. */
+  ePoseLeftAnkle = 15,      /**< Left ankle. */
+  ePoseRightAnkle = 16,     /**< Right ankle. */
+} ePhovionPosePoint_t;
+
+/**
+ * @enum ePhovionDetectPoint_t
+ * @brief DETECT point indices. Check pointCount and PHOVION_FLAG_DETECT_TWO_POINTS before reading point 1.
+ */
+typedef enum : uint8_t {
+  eDetectCenter = 0,        /**< Center of the bounding box. */
+  eDetectNearest = 1,       /**< Nearest point in the box with support from neighboring depth samples. */
+} ePhovionDetectPoint_t;
+
+/**
+ * @enum ePhovionTofMode_t
+ * @brief ToF measurement profile, independent of the selected AI model.
+ */
+typedef enum : uint8_t {
+  eTofAmbient = 0,    ///< Strong ambient light
+  eTofPrecision = 1   ///< Indoor precision
+} ePhovionTofMode_t;
+
+/**
  * @enum ePhovionBaud_t
- * @brief Baud rates the device accepts. The value is the rate written by setDeviceBaud().
+ * @brief Supported UART baud rates.
  */
 typedef enum {
   eBaud9600 = 9600,     /**< 9600 bit/s. */
@@ -122,12 +203,12 @@ typedef enum {
 
 /**
  * @enum ePhovionPointStatus_t
- * @brief Point status is one value, not a bit mask. Non-zero means zMm is not a distance.
+ * @brief Only ePointValid indicates a usable depth.
  */
 typedef enum : uint8_t {
   ePointValid = 0,          /**< zMm is a usable RGB-axis distance. */
   ePointNoTimePair = 1,     /**< No ToF frame inside the time window. */
-  ePointLowConfidence = 2,  /**< AI confidence below 128/255 or XY out of range. */
+  ePointLowConfidence = 2,  /**< Low confidence or coordinates out of range. */
   ePointNoSupport = 3,      /**< Not enough valid ToF neighbors. */
   ePointDepthEdge = 4,      /**< Depth layer or border is inconsistent. */
   ePointNoProcessing = 5,   /**< ST depth processing is unavailable. */
@@ -136,60 +217,69 @@ typedef enum : uint8_t {
 
 /**
  * @struct sPhovionPoint_t
- * @brief One keypoint. The index inside the object is the point id; the wire has no id byte.
- *        HAND: 0 wrist, then thumb, index, middle, ring, little from base to tip.
- *        POSE: COCO order, 0 is the nose. DETECT with FLAG_DETECT_TWO_POINTS: 0 box center, 1 nearest supported depth.
- *        Pixel on the full image is u = x * 480 / 1000, v = y * 360 / 1000. Do not scale XY as a UVC crop.
+ * @brief Image position, confidence and depth of one point.
+ * @n Check status before using zMm. The point index depends on the recognition mode.
  */
 typedef struct {
-  uint16_t x;          /**< 0..1000 across the 480-wide source image. */
-  uint16_t y;          /**< 0..1000 across the 360-high source image. */
-  uint16_t zMm;        /**< RGB optical-axis depth in millimeters. Ignore it unless status is ePointValid. */
-  uint8_t confidence;           /**< AI confidence, 0..255. Percent is value * 100 / 255. */
-  ePhovionPointStatus_t status; /**< Point state. zMm is a distance only when this is ePointValid. */
+  uint16_t x;                  /**< Horizontal position, 0 (left) to 1000 (right). */
+  uint16_t y;                  /**< Vertical position, 0 (top) to 1000 (bottom). */
+  uint16_t zMm;                /**< Depth along the RGB camera axis in mm, valid only for ePointValid. */
+  uint8_t confidence;          /**< Keypoint confidence, 0 to 100%. */
+  ePhovionPointStatus_t status; /**< Depth validity. */
 } sPhovionPoint_t;
 
-/** Binary P2 v1 response to 0x06. Rates are in bits per second. */
+/**
+ * @struct sPhovionBaudInfo_t
+ * @brief Current and startup baud rates in bit/s.
+ */
 typedef struct {
-  uint32_t currentBps;
-  uint32_t savedBps;  ///< Zero if no baud preference is stored.
+  uint32_t currentBps;  ///< Active UART rate in bits per second.
+  uint32_t savedBps;    ///< Zero if no baud preference is stored.
 } sPhovionBaudInfo_t;
 
-/** Binary P2 v2 response to 0x14. */
+/**
+ * @struct sPhovionModelInfo_t
+ * @brief Current and startup recognition modes.
+ */
 typedef struct {
-  ePhovionModel_t active;
-  uint8_t saved;  ///< Model number 0..3, or 0xFF if unset.
+  ePhovionModel_t active;  ///< Currently active model.
+  uint8_t saved;           ///< Model number 0..3, or 0xFF if unset.
 } sPhovionModelInfo_t;
 
-/** One selected point from a validated result. No object array is allocated. */
+/**
+ * @struct sPhovionPointResult_t
+ * @brief Single keypoint returned by readPoint().
+ */
 typedef struct {
-  uint32_t generation;
-  uint32_t captureMs;
-  ePhovionModel_t model;
-  uint8_t flags;
-  uint8_t objectCount;
+  uint32_t generation;    ///< Inference generation shared by all points in this frame.
+  uint32_t captureMs;     ///< RGB capture completion time in MCU milliseconds.
+  ePhovionModel_t model;  ///< Model that produced this result.
+  uint8_t flags;          ///< PHOVION_FLAG_* bits, including the stale indicator.
+  uint8_t objectCount;    ///< Number of objects in this frame, up to 10.
   bool found;             ///< False for an empty frame or missing index.
   sPhovionPoint_t point;  ///< Check found first, then point.status for depth.
 } sPhovionPointResult_t;
 
 /**
  * @struct sPhovionObject_t
- * @brief One person, one hand, or one detection box. The list index is not a track id.
+ * @brief One hand, person or detection box in the current frame.
+ * @n The object index is local to this frame. Choose the point names that match result.model.
+ * @n Use ePhovionHandPoint_t for HAND, ePhovionPosePoint_t for POSE and ePhovionDetectPoint_t for DETECT.
  */
 typedef struct {
   uint16_t x1;          /**< Box left, 0..1000. */
   uint16_t y1;          /**< Box top, 0..1000. */
   uint16_t x2;          /**< Box right, 0..1000. */
   uint16_t y2;          /**< Box bottom, 0..1000. */
-  uint16_t label;       /**< HAND: 0 left, 1 right, and it may be wrong. DETECT: class index. */
-  uint8_t confidence;   /**< Object confidence, 0..255. */
-  uint8_t pointCount;   /**< Following points. Do not assume 21. */
-  sPhovionPoint_t points[PHOVION_MAX_POINTS];
+  uint16_t label;       /**< HAND: estimated side (0 left, 1 right). DETECT: category index. */
+  uint8_t confidence;   /**< Object confidence, 0..100 percent. */
+  uint8_t pointCount;   /**< Number of points in this object. Check before indexing points[]. */
+  sPhovionPoint_t points[PHOVION_MAX_POINTS]; /**< Use a named index such as eHandIndexTip in HAND mode. */
 } sPhovionObject_t;
 
 /**
  * @struct sPhovionResult_t
- * @brief One 0x90 result. Compare generation to see a new inference. dtMs is valid only when flags bit0 is set and the value is not 32767.
+ * @brief Latest recognition result. A change in generation indicates a new result.
  */
 typedef struct {
   uint32_t sequence;      /**< RGB source frame number. */
@@ -199,8 +289,8 @@ typedef struct {
   uint32_t tofMs;         /**< Matched ToF completion time, MCU milliseconds. */
   uint32_t generation;    /**< Result generation. The same value is not a new inference. */
   uint16_t inferenceMs;   /**< Inference time in milliseconds. */
-  int16_t dtMs;           /**< ToF completion minus RGB completion. Signed. */
-  ePhovionModel_t model;  /**< Model of this result, which can lag a setModel request. */
+  int16_t dtMs;           /**< ToF time minus RGB time, valid with PHOVION_FLAG_TIME_MATCH and dtMs != 32767. */
+  ePhovionModel_t model;  /**< Recognition mode used for this frame. */
   uint8_t objectCount;    /**< Number of stored objects, from 0 through PHOVION_MAX_OBJECTS. */
   uint8_t flags;          /**< PHOVION_FLAG_* bits. Several may be set together. */
   uint8_t reserved;       /**< Device sends 0. */
@@ -209,116 +299,150 @@ typedef struct {
 
 /**
  * @class DFRobot_Phovion
- * @brief Master of the Phovion Spatial Perception P2 data UART (SKU SEN0770). Open the Stream at the device baud before begin().
- *        The port is 8N1, no flow control. Example baud is fixed at 115200.
- *        Connect module P2 TX to host RX and module P2 RX to host TX. Use 3.3 V TTL and share ground.
+ * @brief Phovion 3D AI sensor (SEN0770).
+ * @n Use 3.3 V UART signals. Cross TX and RX and connect the grounds.
  */
 class DFRobot_Phovion {
 public:
   /**
    * @fn DFRobot_Phovion
-   * @brief Does not open the serial port and does not change the baud rate.
-   * @n Open the port at the rate the camera currently uses before the first call.
-   *    The library never calls begin() on the Stream and never switches its rate, so a
-   *    wrong host rate shows up as lastError() == ePhovionTimeout, not as a compile error.
-   * @param stream UART already begun at the baud rate the camera is using.
+   * @brief Connect to the sensor's serial port.
+   * @n Use separate ports for the sensor and the Serial Monitor.
+   * @param stream Serial port, such as Serial1.
    */
   DFRobot_Phovion(Stream &stream);
 
   /**
    * @fn begin
-   * @brief Clears the receive buffer only. It does not probe the camera and does not change either baud rate.
-   * @n Bytes already queued when the sketch starts are discarded, so a reply left over from
-   *    the previous power-on cannot be mistaken for an answer to the first request.
-   *    Call it once after opening the Stream. Communication is proven by the next call that
-   *    expects a reply, normally setModel() or read().
-   * @return true. The port must already be open.
+   * @brief Initialize communication and check the sensor connection.
+   * @n Open the serial port at the sensor's current baud rate first.
+   * @return true if the sensor responds correctly, otherwise false.
    */
   bool begin(void);
 
-  /** Read the active and saved model without changing either one. */
-  bool getModel(sPhovionModelInfo_t *info);
-
-  /** Read both P2 rates over an already synchronized UART. */
-  bool getDeviceBaud(sPhovionBaudInfo_t *info);
+  /**
+   * @fn getMode
+   * @brief Read the current and saved recognition modes.
+   * @n A saved value of 0xFF means no mode has been saved.
+   * @param info Receives the current mode (active) and startup mode (saved).
+   * @return true on success, false on failure.
+   */
+  bool getMode(sPhovionModelInfo_t *info);
 
   /**
-   * Request a binary AI result and keep just one zero-based object/point pair.
-   * Works up to the wire limits even in a reduced-capacity build.
-   * A valid frame with no matching point returns true with found=false.
-   * A failed request leaves result unchanged.
+   * @fn getBaud
+   * @brief Read the current and saved baud rates.
+   * @n A savedBps value of 0 means no rate has been saved.
+   * @param info Receives currentBps and savedBps in bit/s.
+   * @return true on success, false on failure.
    */
-  bool readPoint(uint8_t objectIndex, uint8_t pointIndex, sPhovionPointResult_t *result,
-                 uint32_t timeoutMs = PHOVION_QUERY_TIMEOUT_MS);
+  bool getBaud(sPhovionBaudInfo_t *info);
 
   /**
-   * @fn setModel
-   * @brief Switch the AI model and save it for power-on.
-   * @n Frames already in transit may still belong to the previous model.
-   *    A HAND label is an estimated left or right hand, not a track id.
-   *    eModelRgbd: stops AI inference. Every read returns an empty 40-byte frame with object_count 0, and its model field is 0. RGB images and raw ToF data are not sent on this port.
-   *    eModelPose: body, 17 COCO points, up to 10 people.
-   *    eModelHand: hand, 21 points, 0 to 2 hands in one RGB frame.
-   *    eModelDetect: detection, 2 points per box on new firmware.
-   * @param model eModelRgbd, eModelPose, eModelHand, or eModelDetect.
-   * @return true when the requested model is active and saved. Requires compatible firmware.
+   * @fn readPoint
+   * @brief Read one point from the latest result.
+   * @n Point 0 is the wrist in HAND, the nose in POSE and the box center in DETECT.
+   * @n Check found before using the point. Depth is valid only when point.status is ePointValid.
+   * @param objectIndex Zero-based object index in this frame, 0 to 9.
+   * @param pointIndex A point such as eHandIndexTip or ePoseLeftWrist. HAND 0-20, POSE 0-16, DETECT 0-1.
+   * @param result Receives the point and its frame information.
+   * @return true for a valid frame, even if the point is absent. On failure, returns false and leaves result unchanged.
    */
-  bool setModel(ePhovionModel_t model);
+  bool readPoint(uint8_t objectIndex, uint8_t pointIndex, sPhovionPointResult_t *result);
 
   /**
-   * @fn setDeviceBaud
-   * @brief Store a baud rate that the device uses after the next power-on.
-   * @n Sends 0x05 and waits for 0x85. The UART in use stays at its current rate, so the host port is not changed.
-   *    Open the host UART at the saved rate only after power has been removed and restored.
-   *    Saving the rate that is already stored returns success and does not use another record.
-   *    eBaud9600, eBaud19200, eBaud38400, eBaud57600, eBaud115200, eBaud230400, eBaud460800, eBaud921600:
-   *    each enumerator value is the bit rate sent in the request, and a rate outside this set is rejected locally.
-   * @param baud eBaud9600 through eBaud921600. The enumerator value is the bit rate.
-   * @return true when 0x85 reports status 0 and echoes the same rate. A non-zero status sets lastError() to ePhovionSaveFailed.
+   * @fn setMode
+   * @brief Switch recognition modes and save the selection for next power-on.
+   * @n Check result.model after switching. The first result may still use the previous mode.
+   * @param mode eModeHand (hand), eModePose (body), eModeDetect (objects) or eModeRgbd (AI off).
+   * @return true if the mode was applied and saved, otherwise false.
    */
-  bool setDeviceBaud(ePhovionBaud_t baud);
+  bool setMode(ePhovionModel_t mode);
 
   /**
-   * @fn read
-   * @brief Send 0x10 and wait for the next result.
-   * @n Sends 0x10 and waits for the next 0x90. That frame is the latest result, not a fresh capture.
-   *    objectCount 0 and a 40-byte frame is a successful read, not a link failure.
-   *    A point with status other than 0 has zMm 0 and must not be shown as a distance of 0 mm.
-   *    x and y are 0..1000 on the full 480x360 source image.
-   * @param result Filled only when a legal frame fits this build.
-   * @param timeoutMs Positive wait for the result. Default 2200 ms.
-   * @return true when one legal 0x90 is stored in result.
+   * @fn setBaud
+   * @brief Save the baud rate for the next power-on.
+   * @n The current rate stays unchanged. Update the host port when the sensor restarts.
+   * @param baud Baud rate, such as eBaud115200.
+   * @return true if saved, otherwise false.
    */
-  bool read(sPhovionResult_t *result, uint32_t timeoutMs = PHOVION_QUERY_TIMEOUT_MS);
+  bool setBaud(ePhovionBaud_t baud);
+
+  /**
+   * @fn getTofMode
+   * @brief Read the current ToF measurement mode.
+   * @n The ToF mode is independent of the recognition mode.
+   * @param mode Receives eTofPrecision or eTofAmbient.
+   * @return true on success, false on failure.
+   */
+  bool getTofMode(ePhovionTofMode_t *mode);
+
+  /**
+   * @fn setTofMode
+   * @brief Switch the ToF measurement mode.
+   * @n Switching may take a few seconds. The setting lasts until restart.
+   * @param mode eTofPrecision for indoor use or eTofAmbient for bright light.
+   * @return true if the selected mode is active, otherwise false.
+   */
+  bool setTofMode(ePhovionTofMode_t mode);
+
+  /**
+   * @fn setDetectConfidence
+   * @brief Set the minimum confidence for object detection.
+   * @n Lower scores are filtered out. Restarting restores the default of 40%.
+   * @param percent Threshold from 5 to 95, in percent.
+   * @return true on success, false on failure.
+   */
+  bool setDetectConfidence(uint8_t percent);
+
+  /**
+   * @fn getDetectConfidence
+   * @brief Read the current object detection threshold.
+   * @n This threshold applies only to eModeDetect.
+   * @param percent Receives the threshold in percent.
+   * @return true on success, false on failure.
+   */
+  bool getDetectConfidence(uint8_t *percent);
+
+  /**
+   * @fn getDetectLabelName
+   * @brief Read a class name from the sensor's current detection model.
+   * @n Use in eModeDetect. Custom models supply their own names.
+   * @param label Class index from the detection result.
+   * @param name Buffer for the class name, such as char name[PHOVION_LABEL_SIZE].
+   * @param size Buffer size in bytes, including the terminating null.
+   * @return true on success. On failure, returns false and leaves name unchanged.
+   */
+  bool getDetectLabelName(uint16_t label, char *name, size_t size);
+
+  /**
+   * @fn getResult
+   * @brief Read all objects in the latest frame.
+   * @n A frame can contain up to 2 hands, 10 people or 4 detection boxes, depending on the mode.
+   * @n Check objectCount and pointCount before using an index such as objects[0].points[ePoseNose] in POSE.
+   * @n Use zMm only when status is ePointValid.
+   * @param result Receives the objects and their keypoints. Confidence is a percentage from 0 to 100.
+   * @return true for a valid frame, including one with no objects. On failure, returns false and leaves result unchanged.
+   */
+  bool getResult(sPhovionResult_t *result);
 
   /**
    * @fn lastError
-   * @brief Status of the last completed public call.
-   * @n Use lastDeviceStatus() for a detailed model or baud save error from the device.
-   * @return The most recent completed status.
+   * @brief Get the result of the last operation.
+   * @n Call immediately after a failed request.
+   * @return ePhovionOk on success or an error code on failure.
    */
   ePhovionError_t lastError(void);
 
   /**
    * @fn lastDeviceStatus
-   * @brief Signed error status reported by the device during the last operation.
-   * @n Clear it by running a successful call; every request resets it before sending.
-   *    For a model change, -11 means the model is unavailable, -12 means the device is busy,
-   *    and -13 means activation timed out. With -13 the device may already have saved the
-   *    model, so check result.model in a later read() instead of repeating the request.
-   *    A reply rejection without a detail code leaves it 0, and lastError() reports
-   *    ePhovionRejected in that case.
-   * @return The status sent by the device, or 0 if the reply had no detail or the operation succeeded.
+   * @brief Read the status code reported by the sensor.
+   * @n If a mode change times out, use getMode() to check the current mode.
+   * @return Sensor status code, or 0 on success or when no details are available.
    */
   int32_t lastDeviceStatus(void) const;
 
-private:
-  Stream &_stream;
-  uint8_t _buf[PHOVION_MAX_FRAME];
-  uint16_t _len;
-  ePhovionError_t _error;
-  int32_t _deviceStatus;
-
+protected:
   static uint16_t updateCrc16(uint16_t crc, uint8_t byte);
   static uint16_t crc16(const uint8_t *data, size_t length);
   static uint16_t rd16(const uint8_t *data);
@@ -326,11 +450,14 @@ private:
   static uint32_t rd32(const uint8_t *data);
   static bool baudAllowed(uint32_t baud);
   bool sendFrame(uint8_t version, uint8_t cmd, const uint8_t *payload, uint8_t length);
+  bool requestSetting(uint8_t cmd, uint8_t response, const uint8_t *value,
+                      uint32_t timeoutMs = PHOVION_QUERY_TIMEOUT_MS);
   void drainInput(void);
   bool receiveBytes(uint16_t size, uint32_t start, uint32_t timeoutMs);
   struct PointSelector;
   int streamResult(uint16_t length, uint32_t start, uint32_t timeoutMs, PointSelector *selector);
   static bool validPoint(const uint8_t *point);
+  static uint8_t confidencePercent(uint8_t raw);
   static void decodePoint(const uint8_t *point, sPhovionPoint_t *out);
   void dropByte(void);
   void consume(uint16_t payloadLen);
@@ -338,6 +465,13 @@ private:
   int checkResult(uint8_t headerCount);
   void fillResult(sPhovionResult_t *out);
   bool verifyModel(uint8_t model);
+
+private:
+  Stream &_stream;
+  uint8_t _buf[PHOVION_MAX_FRAME];
+  uint16_t _len;
+  ePhovionError_t _error;
+  int32_t _deviceStatus;
 };
 
 #endif

@@ -1,18 +1,11 @@
 /*!
  * @file readDetect.ino
- * @brief Example: select object detection and print each box plus its depth points.
- * @n Wiring is the hardware connection table below. VCC is 3.3 V only.
- * @n UNO, Mega2560 and Leonardo are not supported. The device UART defaults to 115200 8N1.
- * @n setDeviceBaud() stores a rate for the next power-on and is not called here.
- * @n ESP8266 SoftwareSerial can drop long frames at 115200. Ten-person pose needs a hardware UART.
- * @n micro:bit UART pins are marked X. Raspberry Pi 4B uses a Python driver.
- * @details Flow: `Serial.begin(115200)` -> open the sensor port ->
- *          `begin()` -> `setModel(eModelDetect)`. In `loop()`, `read()` until `model` is
- *          DETECT, then print label, confidence, and the box. Point 0 is the box center.
- *          When flags bit7 is set, point 1 is the nearest supported depth inside the box.
- *          Do not copy that depth onto the center. A non-zero status is not a distance.
+ * @brief Show the name, confidence, box and depth for up to four detections.
+ * @details The sketch saves object detection mode for the next power-on.
+ *          Class names come from the detection model on the sensor.
+ *          Point 0 is the box center. Point 1 is the nearest supported point in the box.
  * @copyright   Copyright (c) 2026 DFRobot Co.Ltd (http://www.dfrobot.com)
- * @License     The MIT License (MIT)
+ * @license     The MIT License (MIT)
  * @author [thdyyl](yuanlong.yu@dfrobot.com)
  * @version  V1.0.0
  * @date  2026-12-04
@@ -20,9 +13,9 @@
  */
 
 /* ---------------------------------------------------------------------------------------------------------------------
- * Hardware connection table. VCC is 3.3 V only. UNO, Mega2560 and Leonardo are not supported.
+ * Hardware connection table. TX and RX support 3.3 V logic only.
+ * Connect VCC according to the sensor supply specifications.
  *    Sensor Pin |        MCU Pin        | ESP8266 |   ESP32   | FireBeetle M0 | microbit |
- *     VCC       |         3.3V           |   VCC   |    VCC    |      VCC      |    X     |
  *     GND       |          GND           |   GND   |    GND    |      GND      |    X     |
  *     RX        |        MCU TX          |  5/D6   |   26/D3   |  Serial1 TX1  |    X     |
  *     TX        |        MCU RX          |  4/D7   |   25/D2   |  Serial1 RX1  |    X     |
@@ -31,7 +24,7 @@
 #include <DFRobot_Phovion.h>
 
 #if defined(__AVR__)
-#error "Phovion UART is 3.3 V only. Arduino UNO, Mega and Leonardo are not supported."
+#error "Phovion UART logic is 3.3 V only. Arduino UNO, Mega and Leonardo are not supported."
 #elif defined(ESP8266)
 #include <SoftwareSerial.h>
 SoftwareSerial phovionSerial(4, 5);
@@ -43,6 +36,9 @@ DFRobot_Phovion phovion(Serial1);
 #else
 DFRobot_Phovion phovion(Serial1);
 #endif
+
+// Use 5 to 95 for a percentage, or 0 to keep the sensor's current threshold.
+static const uint8_t detectThreshold = 0;
 
 static void printPoint(const char *role, const sPhovionPoint_t *point) {
   Serial.print(role);
@@ -58,9 +54,10 @@ static void printPoint(const char *role, const sPhovionPoint_t *point) {
   Serial.println(point->zMm);
 }
 
-// Match the device's current P2 baud. The USB console uses its own setting.
-static const uint32_t deviceBaud = 115200;
+static const uint32_t deviceBaud = 115200; // Match the sensor baud rate.
 static bool modelReady = false;
+static uint32_t lastGeneration = 0;
+static bool haveGeneration = false;
 
 void setup(void) {
   Serial.begin(115200);
@@ -75,14 +72,34 @@ void setup(void) {
 #else
   Serial1.begin(deviceBaud);
 #endif
-  phovion.begin();
-  modelReady = phovion.setModel(eModelDetect);
+  while (!phovion.begin()) {
+    Serial.print("Phovion initialization failed, error=");
+    Serial.println((int)phovion.lastError());
+    Serial.println("Check power, TX/RX, GND and baud rate. Retrying...");
+    delay(1000);
+  }
+  Serial.println("Phovion connected.");
+  modelReady = phovion.setMode(eModeDetect);
   if (!modelReady) {
-    Serial.print("setModel failed, error=");
+    Serial.print("setMode failed, error=");
     Serial.print((int)phovion.lastError());
     Serial.print(", deviceStatus=");
     Serial.println(phovion.lastDeviceStatus());
-    Serial.println("Check P2 wiring, device baud and firmware, then restart this sketch.");
+    Serial.println("Check UART wiring, device baud and firmware, then restart this sketch.");
+    return;
+  }
+  if (detectThreshold != 0 && !phovion.setDetectConfidence(detectThreshold)) {
+    Serial.print("Could not set detection threshold, error=");
+    Serial.println((int)phovion.lastError());
+  }
+  uint8_t threshold = 0;
+  if (phovion.getDetectConfidence(&threshold)) {
+    Serial.print("detect threshold=");
+    Serial.print(threshold);
+    Serial.println("%");
+  } else {
+    Serial.print("Threshold unavailable, error=");
+    Serial.println((int)phovion.lastError());
   }
 }
 
@@ -92,27 +109,44 @@ void loop(void) {
     return;
   }
   static sPhovionResult_t result;
-  if (!phovion.read(&result)) {
-    Serial.print("read failed, error=");
-    Serial.println((int)phovion.lastError());
-    if (phovion.lastError() == ePhovionOverflow) {
-      Serial.println("Result exceeds library capacity. See PHOVION_MAX_OBJECTS in the README.");
+  if (!phovion.getResult(&result)) {
+    static uint32_t lastErrorPrint = 0;
+    if ((uint32_t)(millis() - lastErrorPrint) > 1000) {
+      lastErrorPrint = millis();
+      Serial.print("getResult failed, error=");
+      Serial.println((int)phovion.lastError());
+      if (phovion.lastError() == ePhovionOverflow) {
+        Serial.println("For all four detections, allow 4 objects and 2 points per object.");
+      }
     }
     delay(200);
     return;
   }
-  if (result.model != eModelDetect || (result.flags & PHOVION_FLAG_STALE)) {
+  if (result.model != eModeDetect || (result.flags & PHOVION_FLAG_STALE)) {
     delay(50);
     return;
   }
+  if (haveGeneration && result.generation == lastGeneration) {
+    delay(20);
+    return;
+  }
+  haveGeneration = true;
+  lastGeneration = result.generation;
   Serial.print("objects=");
   Serial.println(result.objectCount);
   for (uint8_t i = 0; i < result.objectCount; i++) {
     const sPhovionObject_t *object = &result.objects[i];
-    Serial.print("label=");
+    char name[PHOVION_LABEL_SIZE];
+    const bool hasName = phovion.getDetectLabelName(object->label, name, sizeof(name));
+    Serial.print("#");
+    Serial.print(i + 1);
+    Serial.print(" label=");
     Serial.print(object->label);
+    Serial.print(" name=");
+    Serial.print(hasName ? name : "unavailable");
     Serial.print(" confidence=");
     Serial.print(object->confidence);
+    Serial.print("%");
     Serial.print(" box=");
     Serial.print(object->x1);
     Serial.print(",");
@@ -121,12 +155,11 @@ void loop(void) {
     Serial.print(object->x2);
     Serial.print(",");
     Serial.println(object->y2);
-    if (object->pointCount > 0) {
-      printPoint("center", &object->points[0]);
+    if (object->pointCount > eDetectCenter) {
+      printPoint("point 0 center", &object->points[eDetectCenter]);
     }
-    if (object->pointCount > 1 && (result.flags & PHOVION_FLAG_DETECT_TWO_POINTS) != 0) {
-      printPoint("nearest", &object->points[1]);
+    if (object->pointCount > eDetectNearest && (result.flags & PHOVION_FLAG_DETECT_TWO_POINTS) != 0) {
+      printPoint("point 1 nearest", &object->points[eDetectNearest]);
     }
   }
-  delay(200);
 }

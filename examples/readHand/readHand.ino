@@ -1,19 +1,10 @@
 /*!
  * @file readHand.ino
- * @brief Example: select the hand model, then print boxes and valid RGB-axis depth.
- * @n Wiring is the hardware connection table below. VCC is 3.3 V only.
- * @n UNO, Mega2560 and Leonardo are not supported. The device UART defaults to 115200 8N1.
- * @n setDeviceBaud() stores a rate for the next power-on and is not called here.
- * @n ESP8266 SoftwareSerial can drop long frames at 115200. Ten-person pose needs a hardware UART.
- * @n micro:bit UART pins are marked X. Raspberry Pi 4B uses a Python driver.
- * @details This is the hand demo. Flow: `Serial.begin(115200)` ->
- *          open the sensor port -> `begin()` -> `setModel(eModelHand)`.
- *          `setModel()` activates HAND and saves it for power-on. In `loop()`, `read()` until
- *          `model` is HAND, then print each box and points whose status is valid.
- *          XY is 0..1000 on the 480x360 source image. A non-zero status is not a distance.
- *          A result with objectCount 0 is a successful read.
+ * @brief Show the keypoints with valid depth for up to two hands.
+ * @details The sketch saves hand mode for the next power-on.
+ *          Each hand has 21 points. Coordinates range from 0 to 1000 and depth is in mm.
  * @copyright   Copyright (c) 2026 DFRobot Co.Ltd (http://www.dfrobot.com)
- * @License     The MIT License (MIT)
+ * @license     The MIT License (MIT)
  * @author [thdyyl](yuanlong.yu@dfrobot.com)
  * @version  V1.0.0
  * @date  2026-12-04
@@ -21,9 +12,9 @@
  */
 
 /* ---------------------------------------------------------------------------------------------------------------------
- * Hardware connection table. VCC is 3.3 V only. UNO, Mega2560 and Leonardo are not supported.
+ * Hardware connection table. TX and RX support 3.3 V logic only.
+ * Connect VCC according to the sensor supply specifications.
  *    Sensor Pin |        MCU Pin        | ESP8266 |   ESP32   | FireBeetle M0 | microbit |
- *     VCC       |         3.3V           |   VCC   |    VCC    |      VCC      |    X     |
  *     GND       |          GND           |   GND   |    GND    |      GND      |    X     |
  *     RX        |        MCU TX          |  5/D6   |   26/D3   |  Serial1 TX1  |    X     |
  *     TX        |        MCU RX          |  4/D7   |   25/D2   |  Serial1 RX1  |    X     |
@@ -32,7 +23,7 @@
 #include <DFRobot_Phovion.h>
 
 #if defined(__AVR__)
-#error "Phovion UART is 3.3 V only. Arduino UNO, Mega and Leonardo are not supported."
+#error "Phovion UART logic is 3.3 V only. Arduino UNO, Mega and Leonardo are not supported."
 #elif defined(ESP8266)
 #include <SoftwareSerial.h>
 SoftwareSerial phovionSerial(4, 5);
@@ -45,9 +36,30 @@ DFRobot_Phovion phovion(Serial1);
 DFRobot_Phovion phovion(Serial1);
 #endif
 
-// Match the device's current P2 baud. The USB console uses its own setting.
-static const uint32_t deviceBaud = 115200;
+static const uint32_t deviceBaud = 115200; // Match the sensor baud rate.
 static bool modelReady = false;
+static uint32_t lastGeneration = 0;
+static bool haveGeneration = false;
+
+// Each finger runs from its base to its tip. Use points[eHandIndexTip] for point 8.
+static const char *const pointNames[] = {
+  "wrist",                                            // 0
+  "thumbCMC", "thumbMCP", "thumbIP", "thumbTip",      // 1-4
+  "indexMCP", "indexPIP", "indexDIP", "indexTip",     // 5-8
+  "middleMCP", "middlePIP", "middleDIP", "middleTip", // 9-12
+  "ringMCP", "ringPIP", "ringDIP", "ringTip",         // 13-16
+  "littleMCP", "littlePIP", "littleDIP", "littleTip"  // 17-20
+};
+
+static const char *handSide(uint16_t label) {
+  if (label == 0) {
+    return "left";
+  }
+  if (label == 1) {
+    return "right";
+  }
+  return "unknown";
+}
 
 void setup(void) {
   Serial.begin(115200);
@@ -62,14 +74,20 @@ void setup(void) {
 #else
   Serial1.begin(deviceBaud);
 #endif
-  phovion.begin();
-  modelReady = phovion.setModel(eModelHand);
+  while (!phovion.begin()) {
+    Serial.print("Phovion initialization failed, error=");
+    Serial.println((int)phovion.lastError());
+    Serial.println("Check power, TX/RX, GND and baud rate. Retrying...");
+    delay(1000);
+  }
+  Serial.println("Phovion connected.");
+  modelReady = phovion.setMode(eModeHand);
   if (!modelReady) {
-    Serial.print("setModel failed, error=");
+    Serial.print("setMode failed, error=");
     Serial.print((int)phovion.lastError());
     Serial.print(", deviceStatus=");
     Serial.println(phovion.lastDeviceStatus());
-    Serial.println("Check P2 wiring, device baud and firmware, then restart this sketch.");
+    Serial.println("Check UART wiring, device baud and firmware, then restart this sketch.");
   }
 }
 
@@ -79,25 +97,39 @@ void loop(void) {
     return;
   }
   static sPhovionResult_t result;
-  if (!phovion.read(&result)) {
-    Serial.print("read failed, error=");
-    Serial.println((int)phovion.lastError());
-    if (phovion.lastError() == ePhovionOverflow) {
-      Serial.println("Result exceeds library capacity. See PHOVION_MAX_OBJECTS in the README.");
+  if (!phovion.getResult(&result)) {
+    static uint32_t lastErrorPrint = 0;
+    if ((uint32_t)(millis() - lastErrorPrint) > 1000) {
+      lastErrorPrint = millis();
+      Serial.print("getResult failed, error=");
+      Serial.println((int)phovion.lastError());
+      if (phovion.lastError() == ePhovionOverflow) {
+        Serial.println("For both hands, allow 2 objects and 21 points per object.");
+      }
     }
     delay(200);
     return;
   }
-  if (result.model != eModelHand || (result.flags & PHOVION_FLAG_STALE)) {
+  if (result.model != eModeHand || (result.flags & PHOVION_FLAG_STALE)) {
     delay(50);
     return;
   }
-  Serial.print("objects=");
+  if (haveGeneration && result.generation == lastGeneration) {
+    delay(20);
+    return;
+  }
+  haveGeneration = true;
+  lastGeneration = result.generation;
+  Serial.print("objectCount=");
   Serial.println(result.objectCount);
   for (uint8_t i = 0; i < result.objectCount; i++) {
     const sPhovionObject_t *object = &result.objects[i];
-    Serial.print("label=");
+    Serial.print("#");
+    Serial.print(i + 1);
+    Serial.print(" label=");
     Serial.print(object->label);
+    Serial.print(" side=");
+    Serial.print(handSide(object->label));
     Serial.print(" box=");
     Serial.print(object->x1);
     Serial.print(",");
@@ -105,13 +137,26 @@ void loop(void) {
     Serial.print(",");
     Serial.print(object->x2);
     Serial.print(",");
-    Serial.println(object->y2);
+    Serial.print(object->y2);
+    uint8_t validCount = 0;
+    for (uint8_t p = 0; p < object->pointCount; ++p) {
+      if (object->points[p].status == ePointValid) ++validCount;
+    }
+    Serial.print(" validDepth=");
+    Serial.print(validCount);
+    Serial.print("/");
+    Serial.println(object->pointCount);
     for (uint8_t p = 0; p < object->pointCount; p++) {
       if (object->points[p].status != ePointValid) {
         continue;
       }
       Serial.print("  point ");
       Serial.print(p);
+      Serial.print(" ");
+      Serial.print(pointNames[p]);
+      Serial.print(" confidence=");
+      Serial.print(object->points[p].confidence);
+      Serial.print("%");
       Serial.print(" x=");
       Serial.print(object->points[p].x);
       Serial.print(" y=");
@@ -120,5 +165,4 @@ void loop(void) {
       Serial.println(object->points[p].zMm);
     }
   }
-  delay(200);
 }
